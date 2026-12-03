@@ -54,6 +54,18 @@ public class OpticalElementsAligner
     public int GetStateOfPosition => stateOfShiftXY;
     public int GetPixelsDiff => pixelsDiff;
 
+    public static Settings settings = new Settings(
+       0.0008f,
+       20,
+       16,
+       3,
+       0.05f,
+       0.01f,
+       5,
+       3,
+       MorphShapes.Rect,
+       MorphShapes.Ellipse
+   );
     public SpotOnBorder GetSpotOnBorder()
     {
         return spotOnBorder;
@@ -400,13 +412,13 @@ public class OpticalElementsAligner
     private void LoadSpots(Mat img,int treshold) //TH zakomponovat
     {
         List<Spot> sp = new List<Spot>();
+
         if (img == null || img.Empty())
         {
             Console.WriteLine("LoadSpots: img je null nebo empty");
             return;
         }
-
-        (Mat bin, int currentWhitePixels) = BinaryImg(img);
+        Mat bin = ProcessingImg(img);
 
         Cv2.FindContours(
             bin,
@@ -415,20 +427,36 @@ public class OpticalElementsAligner
             RetrievalModes.External,
             ContourApproximationModes.ApproxSimple
         );
-
         int foundCount = 0;
-
+        int devSpotY = (int)(bin.Height * bin.Width / 100 * settings.DevSpotY);
         for (int i = 0; i < contours.Length; i++)
         {
             double area = Cv2.ContourArea(contours[i]);
             if (area < 5) continue;
 
-            Moments mom = Cv2.Moments(contours[i]);
-            if (Math.Abs(mom.M00) < 1e-9) continue;
+            int minY = int.MaxValue;
+            int maxY = int.MinValue;
 
+            for (int a = 0; a < contours[i].Length; a++)
+            {
+                int y = contours[i][a].Y;
+                if (y < minY) minY = y;
+                if (y > maxY) maxY = y;
+            }
+
+            int minX = contours[i].Min(p => p.X);
+            int maxX = contours[i].Max(p => p.X);
+
+            int diameterX = maxX - minX;
+            int diameterY = maxY - minY;
+
+            Moments mom = Cv2.Moments(contours[i]);
+
+            if (Math.Abs(mom.M00) < 1e-9) continue;
             int xImg = (int)Math.Round(mom.M10 / mom.M00);
             int yImg = (int)Math.Round(mom.M01 / mom.M00);
-            int radiusPx = (int)Math.Round(Math.Sqrt(area / Math.PI));
+
+            int radiusPx = (int)Math.Round(diameterY / 2.0);
 
             if (radiusPx >= 2)
             {
@@ -441,18 +469,6 @@ public class OpticalElementsAligner
 
         spots = sp;
         bin.Dispose();
-    }
-
-    protected Mat ToGray(Mat img)
-    {
-        if (img.Channels() == 1)
-        {
-            return img.Clone();
-        }
-
-        Mat g = new();
-        Cv2.CvtColor(img, g, ColorConversionCodes.BGR2GRAY);
-        return g;
     }
 
     protected (Mat, int) BinaryImg(Mat img)
@@ -473,7 +489,7 @@ public class OpticalElementsAligner
         Mat result = AreaOpen(cleaned, 20);
         int currentWhitePixels = Cv2.CountNonZero(result);
 
-        ShowImage(result);
+        //ShowImage(result);
 
         g.Dispose();
         blur.Dispose();
@@ -586,4 +602,156 @@ public class OpticalElementsAligner
         spotOnBorder = SpotOnBorder.None;
         bw.Dispose();
     }
+    /// <summary>
+    /// Provede kompletní předzpracování obrazu pro detekci bodů.
+    /// </summary>
+    /// <param name="img">Vstupní obraz.</param>
+    /// <returns>Vyčištěný binární obraz připravený pro detekci kontur.</returns>
+    private Mat ProcessingImg(Mat img)
+    {
+        Mat grayImg = ToGray(img);
+        Mat enhancedImg = EnhanceImage(grayImg);
+        Mat thresholdImg = Threshold(enhancedImg);
+        Mat morphCloseImg = MorphClosing(thresholdImg);
+        Mat morphOpenImg = MorphOpening(morphCloseImg);
+
+        grayImg.Dispose();
+        enhancedImg.Dispose();
+        thresholdImg.Dispose();
+        morphCloseImg.Dispose();
+
+        return morphOpenImg;
+    }
+
+    /// <summary>
+    /// Převede vstupní obraz do odstínů šedi.
+    /// </summary>
+    /// <param name="img">Vstupní obraz.</param>
+    /// <returns>Jednokanálový šedotónový obraz.</returns>
+    private Mat ToGray(Mat img)
+    {
+        if (img.Channels() == 1)
+        {
+            return img.Clone();
+        }
+        Mat g = new();
+        Cv2.CvtColor(img, g, ColorConversionCodes.BGR2GRAY);
+        return g;
+    }
+
+    /// <summary>
+    /// Zvýší kontrast obrazu a redukuje šum.
+    /// </summary>
+    /// <param name="img">Vstupní obraz.</param>
+    /// <returns>Upravený obraz po aplikaci CLAHE a mediánového filtru.</returns>
+    private Mat EnhanceImage(Mat img)
+    {
+        Mat claheImg = new Mat();
+        var clahe = Cv2.CreateCLAHE(
+            clipLimit: settings.ClipLimit,
+            tileGridSize: new Size(settings.TileGridSize, settings.TileGridSize)
+        );
+
+        clahe.Apply(img, claheImg);
+        clahe.Dispose();
+        Mat medianImg = new Mat();
+        Cv2.MedianBlur(claheImg, medianImg, 3);
+        claheImg.Dispose();
+
+        return medianImg;
+    }
+
+    /// <summary>
+    /// Provede binární prahování obrazu.
+    /// </summary>
+    /// <param name="img">Vstupní obraz.</param>
+    /// <returns>Binární obraz.</returns>
+    private Mat Threshold(Mat img)
+    {
+        Mat bw = new Mat();
+        int minimumPixels = (int)(img.Height * img.Width / 100 * settings.MinimumPixels);
+
+        int whiteCount = 0;
+        int k = 2;
+        int th = 127;
+
+        for (int i = 0; i < 8; i++)
+        {
+            Cv2.Threshold(img, bw, th, 255, ThresholdTypes.Binary);
+
+            double thCompute = 127.5 / k;
+            whiteCount = Cv2.CountNonZero(bw);
+
+            if (whiteCount < minimumPixels)
+            {
+                th = th - (int)thCompute;
+            }
+            else
+            {
+                th = th + (int)thCompute;
+            }
+            k = k * 2;
+        }
+
+        int whiteCountPost = 0;
+        int maxPixelsDiff = (int)(img.Height * img.Width / 100 * settings.MaxPixelsDiff);
+        for (int i = 0; i < 50; i++)
+        {
+            th -= 1;
+            Cv2.Threshold(img, bw, th, 255, ThresholdTypes.Binary);
+            whiteCountPost = Cv2.CountNonZero(bw);
+
+            if (whiteCountPost - whiteCount > maxPixelsDiff)
+            {
+                th += 1;
+                Cv2.Threshold(img, bw, th, 255, ThresholdTypes.Binary);
+                break;
+            }
+            else
+            {
+                whiteCount = whiteCountPost;
+            }
+        }
+        return bw;
+    }
+
+    /// <summary>
+    /// Provede morfologickou operaci uzavření.
+    /// </summary>
+    /// <param name="img">Binární obraz.</param>
+    /// <returns>Obraz po morfologickém uzavření.</returns>
+    private Mat MorphClosing(Mat img)
+    {
+        Mat imgClosing = new Mat();
+        Mat kernel = Cv2.GetStructuringElement(MorphShapes.Rect, new Size(5, 5));
+        Cv2.MorphologyEx(img, imgClosing, MorphTypes.Close, kernel);
+        kernel.Dispose();
+        return imgClosing;
+    }
+
+    /// <summary>
+    /// Odstraní malé objekty a šum z obrazu.
+    /// </summary>
+    /// <param name="img">Binární obraz.</param>
+    /// <returns>Vyčištěný obraz bez malých artefaktů.</returns>
+    private Mat MorphOpening(Mat img)
+    {
+        Mat result = new Mat();
+
+        Mat kernel = Cv2.GetStructuringElement(
+            MorphShapes.Ellipse,
+            new Size(3, 3));
+
+        Cv2.MorphologyEx(img, result, MorphTypes.Open, kernel);
+
+        kernel.Dispose();
+
+        return result;
+    }
+
+    /// <summary>
+    /// Zobrazí obraz v zmenšeném měřítku.
+    /// </summary>
+    /// <param name="img">Obraz určený k zobrazení.</param>
+
 }

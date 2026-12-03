@@ -6,37 +6,37 @@ enum AlignState
 {
     Processing,
     PreProcessing,
-    Test,  
+    Test,
 }
 class AlignmentRunner
-{  
+{
     static void Main()
-    {      
+    {
         //real
         var aligner = new OpticalElementsAligner();
-        Mat imageToProces = new Mat(); 
+        Mat imageToProces = new Mat();
+        imageToProces = Cv2.ImRead("image.png");
 
         aligner.GetPx = 5.248f;
         aligner.GetSampleShiftXY = 5;
         //aligner.GetSampleShiftXY = (wExternal-wInternal)/2;
         //aligner.GetSampleShiftZ = -sampleShiftZ;
-        //sim
+
         AlignState sw = AlignState.PreProcessing;
         bool endProgram = false;
         int threshold = 1;
+
         do
         {
             switch (sw)
             {
                 case AlignState.PreProcessing:
-            
+
                     aligner.InitSpotMap();
                     sw = AlignState.Processing;
                     break;
 
-                case AlignState.Processing:        
-                    //prepisuje se to ?
-                    imageToProces = Cv2.ImRead("image.png");
+                case AlignState.Processing:
 
                     switch (aligner.GetEvaluation)
                     {
@@ -53,27 +53,23 @@ class AlignmentRunner
                         case AlignError.SampleNotFound:
                             Console.WriteLine("nenasel se vzorek yy");
                             aligner.SampleMoveXY(imageToProces);
-                            imageToProces = Cv2.ImRead("image.png");
                             aligner.SampleSpot(imageToProces, threshold);
                             break;
 
                         case AlignError.SampleOnEdge:
                             Console.WriteLine("vzorek se nachazi na strane snimku");
                             aligner.SampleMoveXY(imageToProces);
-                            imageToProces = Cv2.ImRead("image.png");
                             aligner.SampleSpot(imageToProces, threshold);
                             break;
 
                         case AlignError.NoSampleShift:
                             Console.WriteLine("neni odkaz na puvodni info vzorku");
-                            imageToProces = Cv2.ImRead("image.png");
                             aligner.ReferenceSpot(imageToProces, threshold);
                             sw = AlignState.Test;
                             break;
 
                         case AlignError.MissingZ:
                             Console.WriteLine("neni zmerena hodnota Z");
-                            imageToProces = Cv2.ImRead("image.png");
                             aligner.SampleSpot(imageToProces, threshold);
                             aligner.SampleMoveZ(imageToProces);
                             break;
@@ -93,5 +89,33 @@ class AlignmentRunner
 
         }
         while (!endProgram);
+    }
+    public static void ShowSpotsOnImage(Mat image, List<Spot> spots)
+    {
+        if (image == null || image.Empty())
+        {
+            Console.WriteLine("ShowImage: img je null nebo empty");
+            return;
+        }
+        using var small = new Mat();
+        Cv2.Resize(image, small, new Size(), 0.5, 0.5);
+
+        foreach (var spot in spots)
+        {
+            int x = (int)(spot.GetCoordX * 0.5);
+            int y = (int)(spot.GetCoordY * 0.5);
+
+            int radius = (int)(spot.GetRadius * 0.5);
+            int thickness = 1;
+            Cv2.Circle(
+                small,
+                new Point(x, y),
+                radius,
+                Scalar.Red,
+                thickness
+            );
+        }
+        Cv2.ImShow("Reference", small);
+        Cv2.WaitKey();
     }
 }

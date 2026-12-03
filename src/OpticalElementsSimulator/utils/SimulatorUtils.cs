@@ -35,7 +35,14 @@ namespace OpticalElementsSimulator
         public IReadOnlyDictionary<ImageKey, Mat> GetImages => images;
         public IReadOnlyDictionary<SpotKey, Spot> GetSpots => spots;
 
-        public void ImageRandGenerator(int hExternal, int wExternal, int hInternal, int wInternal, int noise, int r)
+        public void ImageRandGenerator(
+            int hExternal,
+            int wExternal,
+            int hInternal, 
+            int wInternal,
+            int noise,
+            int refRadiusMax,
+            int sampleRadius)
         {
             spots.Clear();
             images.Clear();
@@ -58,7 +65,7 @@ namespace OpticalElementsSimulator
             int xp = wExternal / 2 - parCoordX;
             int yp = hExternal / 2 - parCoordY;
 
-            int refRadius = rnd.Next(10, r);
+            int refRadius = rnd.Next(10, refRadiusMax);
 
             if (xr * xr + yr * yr > xp * xp + yp * yp)
             {
@@ -66,8 +73,8 @@ namespace OpticalElementsSimulator
                 (refCoordY, parCoordY) = (parCoordY, refCoordY);
             }
 
-           
-            int sampRadius = 50;
+
+            int sampRadius = sampleRadius;
             float sampleZ = rnd.Next(0, 200) - 100;
             if (sampleZ >= 0) sampleZ += 1;
 
