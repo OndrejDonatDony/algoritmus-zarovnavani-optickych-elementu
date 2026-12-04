@@ -72,25 +72,21 @@ public class SimulatorRunner
         }
 
         var settings = currentSettings;
-
-        float sampleShiftZ = 20;
-        int threshold = 0;
-
-        int shiftCoordXY =
-            (settings.WidthExternal - settings.WidthInternal) / 2;
-
         var aligner = new OpticalElementsAligner();
 
         // Původní kalibrace měla pevnou hodnotu:
         // aligner.GetPx = 5.248f;
         // Stejně jako v AlignmentRunneru připadá na šířku snímku 50 mm.
-        const float rangeLateralMm = 50f;
+      
         int frameWidthPx = sim.GetImages[ImageKey.SampleImageTrim].Width;
-
-        aligner.RangeLateral = rangeLateralMm;
-        aligner.GetPx = frameWidthPx / rangeLateralMm;
-        aligner.GetSampleShiftXY = shiftCoordXY;
-        aligner.GetSampleShiftZ = -sampleShiftZ;
+        
+        aligner.GetSampleShiftXY = 5;
+        aligner.Rows = Axis.positiveX;
+        aligner.Columns = Axis.negativeY;
+        aligner.AxialMovement = 2;//mm
+        aligner.RangeLateral = 50f;//mm
+        aligner.Task = AligningOpticalElements.Task.confocal;
+        aligner.RangelateralAngle = 1;
 
         aligner.InitSpotMap();
 
@@ -118,7 +114,7 @@ public class SimulatorRunner
             {
                 case AlignError.NoSpots:
                 case AlignError.TooManySpots:
-                    aligner.ReferenceSpot(imageToProcess, threshold);
+                    aligner.ReferenceSpot(imageToProcess);
                     break;
 
                 case AlignError.SampleNotFound:
@@ -130,72 +126,48 @@ public class SimulatorRunner
                         aligner.GetStateOfPosition,
                         aligner.GetSpotOnBorder());
 
-                    aligner.SampleSpot(
-                        sim.GetImages[ImageKey.SampleImageTrim],
-                        threshold);
-
+                    aligner.SampleSpot(sim.GetImages[ImageKey.SampleImageTrim]);
                     break;
 
                 case AlignError.NoSampleShift:
-                    // Původně se tu vzorek ještě posunul v XY:
-                    // sim.SimSampleMoveXY(
-                    //     aligner.GetSampleShiftXY,
-                    //     aligner.GetStateOfPosition,
-                    //     aligner.GetSpotOnBorder());
-
-                    // Stejně jako AlignmentRunner vyhodnotíme referenci
-                    // v aktuálním snímku a přejdeme k výsledku.
-                    aligner.ReferenceSpot(imageToProcess, threshold);
+                    aligner.ReferenceSpot(imageToProcess);
                     endProgram = true;
                     break;
 
                 case AlignError.MissingZ:
+                    
+                    Spot sampleBeforeMove = aligner.GetSampleSpot;
+                    sim.SimSampleMoveZ(aligner.GetSampleShiftZ);
+
+                    Mat shiftedImage = sim.GetImages[ImageKey.SampleImageTrim];
+                    aligner.SampleSpot(shiftedImage);
+
+                    Spot sampleAfterMove = aligner.GetSampleSpot;
+                    if (sampleAfterMove == null ||
+                        ReferenceEquals(sampleBeforeMove, sampleAfterMove))
                     {
-                        // Původní postup pokračoval k výpočtu Z po každém pokusu o detekci.
-                        // sim.SimSampleMoveZ(aligner.GetSampleShiftZ);
-                        // aligner.SampleSpot(sim.GetImages[ImageKey.SampleImageTrim], threshold);
-                        // aligner.SampleMoveZ(sim.GetImages[ImageKey.SampleImageTrim]);
-
-                        // Uložíme objekt vzorku před pohybem, abychom poznali,
-                        // zda ho SampleSpot po pohybu nahradil novou detekcí.
-                        Spot sampleBeforeMove = aligner.GetSampleSpot;
-                        sim.SimSampleMoveZ(aligner.GetSampleShiftZ);
-
-                        // Detekce i výpočet pracují se stejným snímkem po posunu.
-                        Mat shiftedImage = sim.GetImages[ImageKey.SampleImageTrim];
-                        aligner.SampleSpot(shiftedImage, threshold);
-
-                        Spot sampleAfterMove = aligner.GetSampleSpot;
-                        if (sampleAfterMove == null ||
-                            ReferenceEquals(sampleBeforeMove, sampleAfterMove))
-                        {
-                            resultText =
-                                "Po posunu v ose Z se nepodařilo znovu detekovat vzorek.";
-                            endProgram = true;
-                            break;
-                        }
-
-                        // SampleMoveZ vytvoří nový Spot, pokud se podaří dopočítat Z.
-                        // Pokud zůstane stejný objekt, vypíšeme poloměry pro diagnostiku.
-                        aligner.SampleMoveZ(shiftedImage);
-
-                        if (ReferenceEquals(sampleAfterMove, aligner.GetSampleSpot))
-                        {
-                            resultText = "Z nelze určit. "
-                                + $"Detekovaný poloměr před posunem: {sampleBeforeMove.GetRadius} px, "
-                                + $"po posunu: {sampleAfterMove.GetRadius} px.";
-                            endProgram = true;
-                        }
-                        else if (aligner.GetEvaluation == AlignError.MissingZ &&
-                                 aligner.GetSampleSpot.GetCoordZ == 0)
-                        {
-                            // AlignTest používá nulu také jako značku chybějícího Z.
-                            // Nový Spot už obsahuje vypočtené Z = 0, takže další posun není potřeba.
-                            endProgram = true;
-                        }
-
+                        resultText = "Po posunu v ose Z se nepodařilo znovu detekovat vzorek.";
+                        endProgram = true;
                         break;
                     }
+
+                    aligner.SampleMoveZ(shiftedImage);
+
+                    if (ReferenceEquals(sampleAfterMove, aligner.GetSampleSpot))
+                    {
+                        resultText = "Z nelze určit. "
+                            + $"Detekovaný poloměr před posunem: {sampleBeforeMove.GetRadius} px, "
+                            + $"po posunu: {sampleAfterMove.GetRadius} px.";
+                        endProgram = true;
+                    }
+                    else if (aligner.GetEvaluation == AlignError.MissingZ &&
+                                aligner.GetSampleSpot.GetCoordZ == 0)
+                    {
+                        endProgram = true;
+                    }
+
+                    break;
+                    
 
                 case AlignError.Ok:
                     endProgram = true;
@@ -205,16 +177,12 @@ public class SimulatorRunner
 
         if (string.IsNullOrEmpty(resultText))
         {
-            // Detekce i referenční hodnota mají počátek v levém horním rohu výřezu.
             resultText = Result(
                 aligner.GetSampleSpot,
                 sim.GetSpots[SpotKey.SampleSpotTrim],
                 aligner.RangeLateral,
                 frameWidthPx);
         }
-
-        //poslední stav obrázku
-        // UI dostává až finální náhled, proto jej vytvoříme po skončení smyčky.
         Mat previewFull = DrawSampleImage(
             sim.GetImages[ImageKey.SampleImage],
             sim.GetSpots[SpotKey.RefSpot],
@@ -247,8 +215,6 @@ public class SimulatorRunner
 
         if (spotSimTrim != null)
         {
-            // sb.AppendLine("Simulace:");
-            // Tyto hodnoty pocházejí přímo z modelu simulátoru.
             sb.AppendLine("Simulace (referenční hodnoty):");
             AppendSpotResult(sb, spotSimTrim, rangeLateralMm, frameWidthPx);
             sb.AppendLine();
@@ -256,8 +222,6 @@ public class SimulatorRunner
 
         if (spot != null)
         {
-            // sb.AppendLine("Real:");
-            // Tyto hodnoty vrací algoritmus zpracovávající simulovaný snímek.
             sb.AppendLine("Výsledek detekce:");
             AppendSpotResult(sb, spot, rangeLateralMm, frameWidthPx);
         }
@@ -272,7 +236,6 @@ public class SimulatorRunner
     private static void AppendSpotResult(
         StringBuilder sb, Spot spot, float rangeLateralMm, int frameWidthPx)
     {
-        // Stejný přepočet jako v AlignmentRunneru.
         float xMm = spot.GetCoordX * rangeLateralMm / frameWidthPx;
         float yMm = spot.GetCoordY * rangeLateralMm / frameWidthPx;
         float zMm = spot.GetCoordZ;
@@ -280,12 +243,8 @@ public class SimulatorRunner
 
         sb.AppendLine($"X: {xMm:F4} mm");
         sb.AppendLine($"Y: {yMm:F4} mm");
-        sb.AppendLine($"Z: {zMm:F4} mm" + "frameWidthPx" +frameWidthPx);
+        sb.AppendLine($"Z: {zMm:F4} mm");
         sb.AppendLine($"Poloměr: {radiusMm:F4} mm ({spot.GetRadius:0.##} px)");
-
-        // Původní převod měl pevnou kalibraci 5,248 px/mm.
-        // Například 26 px při 5,248 px/mm odpovídá hodnotě 4,9543 mm.
-        // Průměr v pixelech umožňuje porovnat hodnoty před převodem na milimetry.
         sb.AppendLine($"Průměr: {2 * radiusMm:F4} mm ({2 * spot.GetRadius:0.##} px)");
     }
 

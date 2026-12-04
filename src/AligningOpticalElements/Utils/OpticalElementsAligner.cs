@@ -1,4 +1,5 @@
 ﻿using OpenCvSharp;
+using System.Text;
 
 namespace AligningOpticalElements;
 
@@ -165,6 +166,7 @@ public class OpticalElementsAligner
         set => sampleShiftXY = value;
     }
 
+
     public void AlignTest()
     {
 
@@ -197,6 +199,10 @@ public class OpticalElementsAligner
         {
             evaluation = AlignError.NoSampleShift;
         }
+        else if (evaluation == AlignError.Ok)
+        {
+
+        }
         return;
     }
     public void InitSpotMap()
@@ -208,10 +214,10 @@ public class OpticalElementsAligner
         }
     }
 
-    public void ReferenceSpot(Mat img, int threshold)
+    public void ReferenceSpot(Mat img)
     {
         List<double> distances = new List<double>();
-        LoadSpots(img, threshold);
+        LoadSpots(img);
 
         if (spots.Count == 0)
         {
@@ -264,7 +270,7 @@ public class OpticalElementsAligner
         AlignTest();
     }
 
-    public void SampleSpot(Mat img, int threshold)
+    public void SampleSpot(Mat img)
     {
         if (spotMap[SpotKeyA.SampleSpot] != null)
         {
@@ -272,7 +278,7 @@ public class OpticalElementsAligner
         }
 
         //histo-por !!!
-        LoadSpots(img, threshold);
+        LoadSpots(img);
         Console.WriteLine(numOfFirstSpots + " first");
         Console.WriteLine(spots.Count() + " actual");
         if (spots.Count == 0)
@@ -444,7 +450,7 @@ public class OpticalElementsAligner
 
     public void SampleMoveZ(Mat img)
     {
-        LoadSpots(img, 0);
+        LoadSpots(img);
 
         // Původní přepnutí znaménka probíhalo až po pohybu simulátoru.
         // Výpočet teď používá posun se znaménkem, se kterým byl pohyb proveden.
@@ -495,7 +501,7 @@ public class OpticalElementsAligner
         // Přičtením provedeného posunu dostaneme Z pro stejný snímek jako XY a poloměr.
         float zAfterMove = -zDistance + axialMovement;
 
-        // Původní uložení Z před posunem:
+     
         // spotMap[SpotKeyA.SampleSpot] = new Spot(
         //     sample.GetCoordX,
         //     sample.GetCoordY,
@@ -511,7 +517,7 @@ public class OpticalElementsAligner
         AlignTest();
     }
 
-    private void LoadSpots(Mat img, int treshold) //TH zakomponovat
+    private void LoadSpots(Mat img) //TH zakomponovat
     {
         List<Spot> sp = new List<Spot>();
 
@@ -957,6 +963,21 @@ public class OpticalElementsAligner
         }
 
         return bestRadius;
+    }
+
+    public String AlignerResult(int imgWidth)
+    {
+        float xCoord = GetSampleSpot.GetCoordX * rangeLateral / imgWidth;
+        float yCoord = GetSampleSpot.GetCoordY * rangeLateral / imgWidth;
+        float zCoord = GetSampleSpot.GetCoordZ;
+        float radius = GetSampleSpot.GetRadius * rangeLateral / imgWidth;
+
+        var sb = new StringBuilder();
+        sb.AppendLine($"X(mm) = {xCoord:F4}")
+          .AppendLine($"Y(mm) = {yCoord:F4}")
+          .AppendLine($"Z(mm) = {zCoord:F4}")
+          .AppendLine($"radius(mm) = {radius:F4}");
+        return sb.ToString();
     }
 
 }
