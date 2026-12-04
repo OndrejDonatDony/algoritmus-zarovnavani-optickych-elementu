@@ -20,17 +20,18 @@ namespace OpticalElementsSimulator
         ParSpotTrim,
         SampleSpotTrim
     }
+
     public class SimulatorUtils
     {
-        
         private Dictionary<ImageKey, Mat> images = new();
         private Dictionary<SpotKey, Spot> spots = new();
         private Random rnd = new Random();
+        private int noise;
+
         public void SetSeed(int seed)
         {
             rnd = new Random(seed);
         }
-        private int noise;
 
         public IReadOnlyDictionary<ImageKey, Mat> GetImages => images;
         public IReadOnlyDictionary<SpotKey, Spot> GetSpots => spots;
@@ -38,15 +39,21 @@ namespace OpticalElementsSimulator
         public void ImageRandGenerator(
             int hExternal,
             int wExternal,
-            int hInternal, 
+            int hInternal,
             int wInternal,
             int noise,
             int refRadiusMax,
             int sampleRadius)
         {
             spots.Clear();
-            images.Clear();
 
+            // Při opětovném generování uvolníme předchozí snímky.
+            foreach (Mat image in images.Values)
+            {
+                image.Dispose();
+            }
+
+            images.Clear();
             this.noise = noise;
 
             int wExternalTrim = (wExternal - wInternal) / 2;
@@ -73,21 +80,51 @@ namespace OpticalElementsSimulator
                 (refCoordY, parCoordY) = (parCoordY, refCoordY);
             }
 
-
             int sampRadius = sampleRadius;
             float sampleZ = rnd.Next(0, 200) - 100;
             if (sampleZ >= 0) sampleZ += 1;
 
-            spots.Add(SpotKey.RefSpot, new Spot(refCoordX, refCoordY, refRadius, 0));
-            spots.Add(SpotKey.ParSpot, new Spot(parCoordX, parCoordY, refRadius, 0));
-            spots.Add(SpotKey.SampleSpot, new Spot(sampleCoordX, sampleCoordY, sampRadius, sampleZ));
+            spots.Add(
+                SpotKey.RefSpot,
+                new Spot(refCoordX, refCoordY, refRadius, 0));
 
-            spots.Add(SpotKey.RefSpotTrim, new Spot(refCoordX - wExternalTrim, refCoordY - hExternalTrim, refRadius, 0));
-            spots.Add(SpotKey.ParSpotTrim, new Spot(parCoordX - wExternalTrim, parCoordY - hExternalTrim, refRadius, 0));
-            spots.Add(SpotKey.SampleSpotTrim, new Spot(sampleCoordX - wExternalTrim, sampleCoordY - hExternalTrim, sampRadius, sampleZ));
+            spots.Add(
+                SpotKey.ParSpot,
+                new Spot(parCoordX, parCoordY, refRadius, 0));
+
+            spots.Add(
+                SpotKey.SampleSpot,
+                new Spot(sampleCoordX, sampleCoordY, sampRadius, sampleZ));
+
+            spots.Add(
+                SpotKey.RefSpotTrim,
+                new Spot(
+                    refCoordX - wExternalTrim,
+                    refCoordY - hExternalTrim,
+                    refRadius,
+                    0));
+
+            spots.Add(
+                SpotKey.ParSpotTrim,
+                new Spot(
+                    parCoordX - wExternalTrim,
+                    parCoordY - hExternalTrim,
+                    refRadius,
+                    0));
+
+            spots.Add(
+                SpotKey.SampleSpotTrim,
+                new Spot(
+                    sampleCoordX - wExternalTrim,
+                    sampleCoordY - hExternalTrim,
+                    sampRadius,
+                    sampleZ));
 
             // Ref image
-            images.Add(ImageKey.RefImage, new Mat(hExternal, wExternal, MatType.CV_8UC1, Scalar.All(0)));
+            images.Add(
+                ImageKey.RefImage,
+                new Mat(hExternal, wExternal, MatType.CV_8UC1, Scalar.All(0)));
+
             SpotApplicator(images[ImageKey.RefImage], spots[SpotKey.RefSpot]);
             SpotApplicator(images[ImageKey.RefImage], spots[SpotKey.ParSpot]);
             NoiseApplicator(noise, images[ImageKey.RefImage]);
@@ -100,116 +137,143 @@ namespace OpticalElementsSimulator
             var roi = new Rect(wExternalTrim, hExternalTrim, wInternal, hInternal);
 
             // Ref trimmed
-            images.Add(ImageKey.RefImageTrim, new Mat(images[ImageKey.RefImage], roi).Clone());
+            using (var refRoi = new Mat(images[ImageKey.RefImage], roi))
+            {
+                images.Add(ImageKey.RefImageTrim, refRoi.Clone());
+            }
 
             // Sample trimmed
-            images.Add(ImageKey.SampleImageTrim, new Mat(images[ImageKey.SampleImage], roi).Clone());
+            using (var sampleRoi = new Mat(images[ImageKey.SampleImage], roi))
+            {
+                images.Add(ImageKey.SampleImageTrim, sampleRoi.Clone());
+            }
         }
 
         public void SimSampleMoveXY(int shift, int state, SpotOnBorder border)
         {
-            (int dx, int dy)[] N8;
-            state = state - 1;
+            Spot sample = spots[SpotKey.SampleSpot];
+            Mat frame = images[ImageKey.SampleImageTrim];
+
+            int dx;
+            int dy;
+
             if (border != SpotOnBorder.None)
             {
-                int x = 0;
-                int y = 0;
-                int i = 4;
+                const int divisor = 4;
+                dx = 0;
+                dy = 0;
 
-                if (border == SpotOnBorder.Left)
+                switch (border)
                 {
-                    x = images[ImageKey.SampleImageTrim].Width / i;
-                    y = 0;
+                    case SpotOnBorder.Left:
+                        dx = frame.Width / divisor;
+                        break;
 
-                }else if(border == SpotOnBorder.Right)
-                {
-                    x = -images[ImageKey.SampleImageTrim].Width / i;
-                    y = 0;
+                    case SpotOnBorder.Right:
+                        dx = -frame.Width / divisor;
+                        break;
+
+                    case SpotOnBorder.Top:
+                        dy = frame.Height / divisor;
+                        break;
+
+                    case SpotOnBorder.Bottom:
+                        // Původně se zde pro svislý posun používala šířka:
+                        // dy = -frame.Width / divisor;
+                        dy = -frame.Height / divisor;
+                        break;
                 }
-                else if(border == SpotOnBorder.Top) 
-                {
-                    x = 0;
-                    y = images[ImageKey.SampleImageTrim].Height / i;
-                }
-                else if (border == SpotOnBorder.Bottom) 
-                {
-                    x = 0;
-                    y = -images[ImageKey.SampleImageTrim].Width / i;
-                }
-                
-                spots[SpotKey.SampleSpot] = new Spot(
-                    spots[SpotKey.SampleSpot].GetCoordX + x,
-                    spots[SpotKey.SampleSpot].GetCoordY + y,
-                    spots[SpotKey.SampleSpot].GetRadius,
-                    spots[SpotKey.SampleSpot].GetCoordZ);
             }
             else
             {
-                N8 = new (int dx, int dy)[]
+                (int dx, int dy)[] moves =
                 {
                     (-shift, shift), (shift, 0), (shift, 0),
                     (0, -shift), (0, -shift),
                     (-shift, 0), (-shift, 0), (0, shift)
                 };
 
-                spots[SpotKey.SampleSpot] = new Spot(
-                    spots[SpotKey.SampleSpot].GetCoordX + N8[state].dx,
-                    spots[SpotKey.SampleSpot].GetCoordY + N8[state].dy,
-                    spots[SpotKey.SampleSpot].GetRadius,
-                    spots[SpotKey.SampleSpot].GetCoordZ);
+                // Pořadí kroků z aligneru je číslované od jedničky.
+                (dx, dy) = moves[state - 1];
             }
 
+            spots[SpotKey.SampleSpot] = new Spot(
+                sample.GetCoordX + dx,
+                sample.GetCoordY + dy,
+                sample.GetRadius,
+                sample.GetCoordZ);
+
             RefreshImage();
-            NoiseApplicator(noise, images[ImageKey.SampleImage]);
-            return;
+
+            // Původní druhý průchod zasahoval jen do plného snímku.
+            // NoiseApplicator(noise, images[ImageKey.SampleImage]);
         }
 
         public void SimSampleMoveZ(float ZS)
         {
             Spot sampleSpot = spots[SpotKey.SampleSpot];
 
-            int RV = sampleSpot.GetRadius;
-            int RC = spots[SpotKey.RefSpot].GetRadius;
+            var RV = sampleSpot.GetRadius;
+            var RC = spots[SpotKey.RefSpot].GetRadius;
             float Z = ZS + sampleSpot.GetCoordZ;
             int RVS = (int)((ZS * RC - Z * RV) / (ZS - Z));
 
             spots[SpotKey.SampleSpot] = new Spot(
-                spots[SpotKey.SampleSpot].GetCoordX,
-                spots[SpotKey.SampleSpot].GetCoordY,
+                sampleSpot.GetCoordX,
+                sampleSpot.GetCoordY,
                 RVS,
-                spots[SpotKey.SampleSpot].GetCoordZ + ZS);
+                Z);
 
             RefreshImage();
-            NoiseApplicator(noise, images[ImageKey.SampleImage]);
-            return;
+
+            // Šum už je v obou snímcích z RefreshImage().
+            // NoiseApplicator(noise, images[ImageKey.SampleImage]);
         }
 
         private void RefreshImage()
         {
-            int wExternal = images[ImageKey.RefImage].Width;
-            int hExternal = images[ImageKey.RefImage].Height;
-            int wInternal = images[ImageKey.RefImageTrim].Width;
-            int hInternal = images[ImageKey.RefImageTrim].Height;
+            Mat referenceImage = images[ImageKey.RefImage];
+            Mat referenceTrim = images[ImageKey.RefImageTrim];
 
-            int borderW = (wExternal - wInternal) / 2;
-            int borderH = (hExternal - hInternal) / 2;
+            int borderW = (referenceImage.Width - referenceTrim.Width) / 2;
+            int borderH = (referenceImage.Height - referenceTrim.Height) / 2;
 
-            var roi = new Rect(borderW, borderH, wInternal, hInternal);
+            var roi = new Rect(
+                borderW, borderH, referenceTrim.Width, referenceTrim.Height);
 
-            images[ImageKey.SampleImage] = images[ImageKey.RefImage].Clone();
-            SpotApplicator(images[ImageKey.SampleImage], spots[SpotKey.SampleSpot]);
-            NoiseApplicator(noise, images[ImageKey.SampleImage]);
+            Spot sample = spots[SpotKey.SampleSpot];
+            Mat sampleImage = images[ImageKey.SampleImage];
 
-            var roiMat = new Mat(images[ImageKey.SampleImage], roi);
-            roiMat.CopyTo(images[ImageKey.SampleImageTrim]);
+            // Překreslíme vzorek v aktuální poloze a velikosti.
+            referenceImage.CopyTo(sampleImage);
+            SpotApplicator(sampleImage, sample);
+            NoiseApplicator(noise, sampleImage);
+
+            // Výřez kopírujeme teprve po aplikaci šumu.
+            using (var roiMat = new Mat(sampleImage, roi))
+            {
+                roiMat.CopyTo(images[ImageKey.SampleImageTrim]);
+            }
+
+            // Bod ve výřezu má stejný poloměr a Z jako bod v plném snímku.
+            spots[SpotKey.SampleSpotTrim] = new Spot(
+                sample.GetCoordX - roi.X,
+                sample.GetCoordY - roi.Y,
+                sample.GetRadius,
+                sample.GetCoordZ);
         }
 
         private void SpotApplicator(Mat img, Spot spot)
         {
-            int radius = spot.GetRadius;
+            // Vykreslování pracuje s celočíselným poloměrem v pixelech.
+            int radius = (int)spot.GetRadius;
+            if (radius <= 0)
+            {
+                return;
+            }
+
             int pointX = spot.GetCoordX;
             int pointY = spot.GetCoordY;
-
             int r2 = radius * radius;
 
             for (int x = pointX - radius; x <= pointX + radius; x++)
@@ -227,7 +291,7 @@ namespace OpticalElementsSimulator
                     if (d2 <= r2)
                     {
                         double value = 255.0 * Math.Exp(-1.0 * d2 / (radius * radius))
-                            / (rnd.Next(1, 3)) * Math.Sqrt(radius / 10.0) / (radius / 10.0);
+                            / rnd.Next(1, 3) * Math.Sqrt(radius / 10.0) / (radius / 10.0);
 
                         img.Set(y, x, (byte)value);
                     }

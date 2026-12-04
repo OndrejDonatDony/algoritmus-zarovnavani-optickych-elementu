@@ -10,5 +10,4 @@ namespace SimulatorUI
     public partial class App : Application
     {
     }
-
 }

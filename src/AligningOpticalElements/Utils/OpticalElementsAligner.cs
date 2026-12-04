@@ -32,30 +32,99 @@ public enum SpotOnBorder
     Top,
     Bottom,
 }
+
+public enum Axis
+{
+    positiveX,
+    negativeX,
+    negativeY,
+    positiveY
+}
+
+public enum Task
+{
+    confocal,
+    ce,
+    flat
+}
 public class OpticalElementsAligner
 {
-  
+
     private List<Spot> spots = new();
     private Dictionary<SpotKeyA, Spot> spotMap = new();
-    private bool firstAlignCoordZ = false;
+
+    // Původní příznak sloužil k otočení znaménka při dalším výpočtu Z.
+    // private bool firstAlignCoordZ = false;
 
     private int numOfFirstSpots;
     private bool allSpotsOnImage = false;
-    private float sampleShiftZ;
+
     private int sampleShiftXY = 0;
     private int pixelsDiff;
 
     private int stateOfShiftXY = 0;
     private float px = 5.248f;
-    private AlignError evaluation = AlignError .NoSpots;
+    private AlignError evaluation = AlignError.NoSpots;
     private SpotOnBorder spotOnBorder;
     public IReadOnlyList<Spot> GetSpots => spots;
     public IReadOnlyDictionary<SpotKeyA, Spot> GetSpotMap => spotMap;
     public int GetStateOfPosition => stateOfShiftXY;
     public int GetPixelsDiff => pixelsDiff;
 
+    private float rangeLateral = 50;//mm range -1 to 1
+    private float rangelateralAngle = 1;//deg range -1 to 1
+    private float axialMovement = 1;//mm default
+    private Axis rows = Axis.positiveX;
+    private Axis columns = Axis.positiveY;
+    private Task task = Task.confocal;
+
+    //settings start
+    public float RangeLateral
+    {
+        get => rangeLateral;
+        set
+        {
+            rangeLateral = Math.Max(0, value);
+        }
+    }
+
+    public float AxialMovement
+    {
+        get => axialMovement;
+        set
+        {
+            axialMovement = Math.Max(0, value);
+        }
+    }
+    public float RangelateralAngle
+    {
+        get => rangelateralAngle;
+        set
+        {
+            rangelateralAngle = Math.Max(0, value);
+        }
+    }
+    public Axis Rows
+    {
+        get => rows;
+        set => rows = value;
+    }
+
+    public Axis Columns
+    {
+        get => columns;
+        set => columns = value;
+    }
+
+    public Task Task
+    {
+        get => task;
+        set => task = value;
+    }
+    //settings end
+
     public static Settings settings = new Settings(
-       0.0008f,
+       0.0008f, //zmizet
        20,
        16,
        3,
@@ -65,15 +134,15 @@ public class OpticalElementsAligner
        3,
        MorphShapes.Rect,
        MorphShapes.Ellipse
-   );
+    );
     public SpotOnBorder GetSpotOnBorder()
     {
         return spotOnBorder;
     }
     public float GetSampleShiftZ
-    { 
-        get => sampleShiftZ;
-        set => sampleShiftZ = value;
+    {
+        get => axialMovement;
+        set => axialMovement = value;
     }
     public Spot GetRefSpot => spotMap.TryGetValue(SpotKeyA.RefSpot, out var s) ? s : null;
     public Spot GetSampleSpot => spotMap.TryGetValue(SpotKeyA.SampleSpot, out var s) ? s : null;
@@ -119,7 +188,7 @@ public class OpticalElementsAligner
             evaluation = AlignError.SampleOnEdge;
             //spotMap[SpotKeyA.SampleSpotShiftZ] != null && spotMap[SpotKeyA.SampleSpot] != null &&
             //spots.Count != spotMap.Values.Count(v => v != null))
-        } 
+        }
         else if (spotMap[SpotKeyA.SampleSpot].GetCoordZ == 0)
         {
             evaluation = AlignError.MissingZ;
@@ -139,10 +208,10 @@ public class OpticalElementsAligner
         }
     }
 
-    public void ReferenceSpot(Mat img,int threshold)
+    public void ReferenceSpot(Mat img, int threshold)
     {
         List<double> distances = new List<double>();
-        LoadSpots(img,threshold);
+        LoadSpots(img, threshold);
 
         if (spots.Count == 0)
         {
@@ -197,13 +266,13 @@ public class OpticalElementsAligner
 
     public void SampleSpot(Mat img, int threshold)
     {
-        if(spotMap[SpotKeyA.SampleSpot] != null)
+        if (spotMap[SpotKeyA.SampleSpot] != null)
         {
             spotMap[SpotKeyA.SampleSpotShiftZ] = spotMap[SpotKeyA.SampleSpot].Clone();
         }
-   
+
         //histo-por !!!
-        LoadSpots(img,threshold);
+        LoadSpots(img, threshold);
         Console.WriteLine(numOfFirstSpots + " first");
         Console.WriteLine(spots.Count() + " actual");
         if (spots.Count == 0)
@@ -212,13 +281,13 @@ public class OpticalElementsAligner
             AlignTest();
             return;
         }
-        if(spots.Count == 1)
+        if (spots.Count == 1)
         {
             Console.WriteLine("jeden v samplu");
             AlignTest();
             return;
         }
-        if (spots.Count == 2) 
+        if (spots.Count == 2)
         {
             Console.WriteLine("dva v samplu");
             for (int i = 0; i < spots.Count; i++)
@@ -338,20 +407,20 @@ public class OpticalElementsAligner
             AlignTest();
             return;
         }
-        
+
 
         if (stateOfShiftXY >= 9)
         {
             Console.WriteLine("spatne nastaveny posun");
             return;
         }
-        if(spots.Count == 3 && !allSpotsOnImage)
+        if (spots.Count == 3 && !allSpotsOnImage)
         {
             stateOfShiftXY = 0;
             sampleShiftXY = sampleShiftXY / 4;
             allSpotsOnImage = true;
         }
-        if(spots.Count != 3 && allSpotsOnImage)
+        if (spots.Count != 3 && allSpotsOnImage)
         {
             stateOfShiftXY = 0;
             sampleShiftXY = sampleShiftXY * 4;
@@ -375,12 +444,16 @@ public class OpticalElementsAligner
 
     public void SampleMoveZ(Mat img)
     {
-        LoadSpots(img,0);
-        if (firstAlignCoordZ)
-        {
-            sampleShiftZ = -sampleShiftZ;
-        }
-        firstAlignCoordZ = true;
+        LoadSpots(img, 0);
+
+        // Původní přepnutí znaménka probíhalo až po pohybu simulátoru.
+        // Výpočet teď používá posun se znaménkem, se kterým byl pohyb proveden.
+        // if (firstAlignCoordZ)
+        // {
+        //     sampleShiftZ = -sampleShiftZ;
+        // }
+        // firstAlignCoordZ = true;
+
         if (spotMap[SpotKeyA.SampleSpotShiftZ] == null ||
             spotMap[SpotKeyA.SampleSpot] == null ||
             spotMap[SpotKeyA.RefSpot] == null)
@@ -393,23 +466,52 @@ public class OpticalElementsAligner
         Spot sample = spotMap[SpotKeyA.SampleSpot];
         Spot reference = spotMap[SpotKeyA.RefSpot];
 
-        float RVS = shifted.GetRadius;
-        float RV = sample.GetRadius;
-        float RC = reference.GetRadius;
+        // SampleSpot před novou detekcí uloží předchozí vzorek do SampleSpotShiftZ.
+        // RVS tedy patří před posun a RV po posunu.
+        
+
+        float RVS = shifted.GetRadius * img.Width / rangeLateral;
+        float RV = sample.GetRadius * img.Width / rangeLateral;
+        float RC = reference.GetRadius * img.Width / rangeLateral;
+
+        System.Diagnostics.Debug.WriteLine(
+            $"Z vstupy [px]: RC={RC}, RVS={RVS}, RV={RV}, " +
+            $"RV - RVS={RV - RVS}; posun={axialMovement} mm");
 
         Console.WriteLine("RVS " + RVS + " RV " + RV + " RC " + RC);
-        float zDistance = sampleShiftZ * (RC - RVS) / (RV - RVS);
+
+        // Stejné poloměry by způsobily dělení nulou.
+        // Při nulovém posunu chybí druhé měření v jiné poloze.
+        if (RV == RVS || axialMovement == 0)
+        {
+            Console.WriteLine("Z nelze určit bez změny poloměru a známého posunu.");
+            return;
+        }
+
+        float zDistance = axialMovement * (RC - RVS) / (RV - RVS);
         Console.WriteLine("zdist " + zDistance);
+
+        // Původní -zDistance představuje Z před posunem.
+        // Přičtením provedeného posunu dostaneme Z pro stejný snímek jako XY a poloměr.
+        float zAfterMove = -zDistance + axialMovement;
+
+        // Původní uložení Z před posunem:
+        // spotMap[SpotKeyA.SampleSpot] = new Spot(
+        //     sample.GetCoordX,
+        //     sample.GetCoordY,
+        //     sample.GetRadius,
+        //     -zDistance);
+
         spotMap[SpotKeyA.SampleSpot] = new Spot(
             sample.GetCoordX,
             sample.GetCoordY,
             sample.GetRadius,
-            -zDistance);
+            zAfterMove);
         Console.WriteLine("vzorek Z");
         AlignTest();
     }
 
-    private void LoadSpots(Mat img,int treshold) //TH zakomponovat
+    private void LoadSpots(Mat img, int treshold) //TH zakomponovat
     {
         List<Spot> sp = new List<Spot>();
 
@@ -462,6 +564,50 @@ public class OpticalElementsAligner
             {
                 foundCount++;
                 sp.Add(new Spot(xImg, yImg, radiusPx, 0f));
+            }
+        }
+        using (Mat gray = ToGray(img))
+        {
+            for (int i = 0; i < sp.Count; i++)
+            {
+                Spot spot = sp[i];
+
+                // Profil musí zůstat uvnitř snímku.
+                int maxRadius = Math.Min(
+                    Math.Min(spot.GetCoordX, gray.Cols - 1 - spot.GetCoordX),
+                    Math.Min(spot.GetCoordY, gray.Rows - 1 - spot.GetCoordY));
+
+                // Omezíme hledání, aby profil nesahal k sousední detekované skvrně.
+                for (int j = 0; j < sp.Count; j++)
+                {
+                    if (i == j)
+                    {
+                        continue;
+                    }
+
+                    double dx = spot.GetCoordX - sp[j].GetCoordX;
+                    double dy = spot.GetCoordY - sp[j].GetCoordY;
+                    int halfDistance = (int)(Math.Sqrt(dx * dx + dy * dy) / 2.0);
+                    maxRadius = Math.Min(maxRadius, halfDistance - 1);
+                }
+
+                int? measuredRadius = MeasureRadiusFromProfile(
+                    gray, spot.GetCoordX, spot.GetCoordY, spot.GetRadius, maxRadius);
+
+                if (measuredRadius.HasValue)
+                {
+                    sp[i] = new Spot(
+                        spot.GetCoordX,
+                        spot.GetCoordY,
+                        measuredRadius.Value,
+                        spot.GetCoordZ);
+                }
+
+                // Pokud okraj nelze odhadnout, ponecháme původní poloměr z kontury.
+                System.Diagnostics.Debug.WriteLine(
+                    $"Poloměr na ({spot.GetCoordX}, {spot.GetCoordY}): " +
+                    $"kontura={spot.GetRadius} px, " +
+                    $"profil={(measuredRadius.HasValue ? $"{measuredRadius.Value} px" : "nenalezen")}");
             }
         }
         //border
@@ -753,5 +899,64 @@ public class OpticalElementsAligner
     /// Zobrazí obraz v zmenšeném měřítku.
     /// </summary>
     /// <param name="img">Obraz určený k zobrazení.</param>
+
+    private static int? MeasureRadiusFromProfile(
+    Mat gray, int centerX, int centerY, int minRadius, int maxRadius)
+    {
+        const int angleCount = 72;
+        const int window = 3;
+        const double minBrightnessDrop = 4.0;
+
+        // Pro každý zkoušený poloměr potřebujeme vzorky uvnitř i vně.
+        int firstRadius = Math.Max(window, minRadius);
+        int lastRadius = maxRadius - window;
+
+        if (firstRadius > lastRadius)
+        {
+            return null;
+        }
+
+        var profile = new double[maxRadius + 1];
+
+        // Nasčítáme jas pixelů na kružnicích kolem detekovaného středu.
+        for (int angleIndex = 0; angleIndex < angleCount; angleIndex++)
+        {
+            double angle = 2.0 * Math.PI * angleIndex / angleCount;
+            double cos = Math.Cos(angle);
+            double sin = Math.Sin(angle);
+
+            for (int radius = 0; radius <= maxRadius; radius++)
+            {
+                int x = centerX + (int)Math.Round(radius * cos);
+                int y = centerY + (int)Math.Round(radius * sin);
+                profile[radius] += gray.At<byte>(y, x);
+            }
+        }
+
+        int? bestRadius = null;
+        double bestDrop = minBrightnessDrop;
+
+        // Hledáme největší pokles jasu od okraje binární kontury směrem ven.
+        for (int radius = firstRadius; radius <= lastRadius; radius++)
+        {
+            double inside = 0;
+            double outside = 0;
+
+            for (int offset = 1; offset <= window; offset++)
+            {
+                inside += profile[radius - offset];
+                outside += profile[radius + offset];
+            }
+
+            double drop = (inside - outside) / (window * angleCount);
+            if (drop > bestDrop)
+            {
+                bestDrop = drop;
+                bestRadius = radius;
+            }
+        }
+
+        return bestRadius;
+    }
 
 }

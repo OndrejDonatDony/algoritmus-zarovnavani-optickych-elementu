@@ -17,10 +17,18 @@ class AlignmentRunner
         Mat imageToProces = new Mat();
         imageToProces = Cv2.ImRead("image.png");
 
-        aligner.GetPx = 5.248f;
+        //aligner.GetPx = 5.248f;
         aligner.GetSampleShiftXY = 5;
         //aligner.GetSampleShiftXY = (wExternal-wInternal)/2;
         //aligner.GetSampleShiftZ = -sampleShiftZ;
+
+        aligner.GetSampleShiftXY = 5;
+        aligner.Rows = Axis.positiveX;
+        aligner.Columns = Axis.negativeY;
+        aligner.AxialMovement = 2;//mm
+        aligner.RangeLateral = 50f;//mm
+        aligner.Task = AligningOpticalElements.Task.confocal;
+        aligner.RangelateralAngle = 1;
 
         AlignState sw = AlignState.PreProcessing;
         bool endProgram = false;
@@ -82,7 +90,8 @@ class AlignmentRunner
                     break;
 
                 case AlignState.Test:
-                    //vzit v potaz zakazanou oblast a odecist od souradnic
+                    String result = aligner.AlignerResult(imageToProces.Width);
+                    Console.WriteLine(result);
                     endProgram = true;
                     break;
             }
