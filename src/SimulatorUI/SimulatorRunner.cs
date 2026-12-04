@@ -80,7 +80,7 @@ public class SimulatorRunner
       
         int frameWidthPx = sim.GetImages[ImageKey.SampleImageTrim].Width;
         
-        aligner.GetSampleShiftXY = 5;
+        aligner.GetSampleShiftXY = (settings.WidthExternal - settings.WidthInternal) / 2;
         aligner.Rows = Axis.positiveX;
         aligner.Columns = Axis.negativeY;
         aligner.AxialMovement = 2;//mm
