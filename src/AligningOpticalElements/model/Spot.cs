@@ -9,7 +9,6 @@ public class Spot
     private float coordZ;
     private int radius;
 
-    // konstruktor
     public Spot(int coordX, int coordY, int radius, float coordZ)
     {
         this.coordX = coordX;
@@ -18,7 +17,6 @@ public class Spot
         this.coordZ = coordZ;
     }
 
-    // getter a setter
     public int GetCoordX { get { return coordX; } }
 
     public int GetCoordY { get { return coordY; } }

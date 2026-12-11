@@ -70,7 +70,6 @@ public class Settings
     /// <param name="morphCloseShape">Typ masky pro morfologické uzavření.</param>
     /// <param name="morphOpenShape">Typ masky pro morfologické otevření.</param>
     public Settings(
-        float devSpotY,
         int clipLimit,
         int tileGridSize,
         int medianKernel,
@@ -81,7 +80,6 @@ public class Settings
         MorphShapes morphCloseShape,
         MorphShapes morphOpenShape)
     {
-        DevSpotY = devSpotY;
         ClipLimit = clipLimit;
         TileGridSize = tileGridSize;
         MedianKernel = medianKernel;
