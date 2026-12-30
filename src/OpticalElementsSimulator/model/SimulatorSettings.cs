@@ -1,10 +1,4 @@
-﻿using System;
-using System.Collections.Generic;
-using System.Linq;
-using System.Text;
-using System.Threading.Tasks;
-
-namespace OpticalElementsSimulator.model
+﻿namespace OpticalElementsSimulator.model
 {
     public class SimulationSettings
     {
@@ -18,5 +12,7 @@ namespace OpticalElementsSimulator.model
         public int ShiftXY { get; set; }
         public float ShiftZ { get; set; }
         public int Seed { get; set; }
+        public int SimulationCount { get; set; } = 1;
     }
 }
+

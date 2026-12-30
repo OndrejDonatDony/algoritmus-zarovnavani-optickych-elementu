@@ -3,27 +3,15 @@ using OpenCvSharp;
 using OpticalElementsSimulator;
 using OpticalElementsSimulator.model;
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
+using System.Globalization;
+using System.IO;
+using System.Linq;
 using System.Text;
 
 /// <summary>
-/// Stavy řízení simulace.
-/// </summary>
-public enum AlignState
-{
-    MainMenu,
-    SimulationImages,
-    LoadImage,
-    Processing,
-    PreProcessing,
-    AlignXY,
-    AlignZ,
-    Test,
-    Error
-}
-
-/// <summary>
-/// Řídí generování náhledu a simulované měření optických elementů.
+/// Řídí generování náhledu, jednotlivé měření a hromadné testování.
 /// </summary>
 public class SimulatorRunner
 {
@@ -31,23 +19,46 @@ public class SimulatorRunner
     private SimulationSettings? currentSettings;
     private bool simulationGenerated = false;
 
+    private const float RangeLateral = 50f;
+    private const float AxialMovement = 5f;
+    private const double RadiusFactor = 0.95;
+
     /// <summary>
     /// Vygeneruje simulované snímky a jejich náhledy.
     /// </summary>
     /// <param name="settings">Konfigurace simulace.</param>
     /// <returns>Náhled plného snímku a výřezu.</returns>
     /// <remarks>Vrácené snímky musí volající uvolnit.</remarks>
-    /// <exception cref="ArgumentNullException">Konfigurace je null.</exception>
-    /// <exception cref="ArgumentOutOfRangeException">Parametry simulace jsou mimo povolený rozsah.</exception>
-    /// <exception cref="OpenCVException">Generování nebo vykreslení obrazu selhalo.</exception>
     public SimulatorRunResult GeneratePreview(SimulationSettings settings)
     {
         ArgumentNullException.ThrowIfNull(settings);
+        GenerateSimulation(settings, settings.Seed);
+
+        try
+        {
+            return CreatePreview(
+                settings,
+                sim!.GetSpots[SpotKey.RefSpotTrim],
+                sim.GetSpots[SpotKey.SampleSpotTrim],
+                "Náhled vygenerován.",
+                false);
+        }
+        catch
+        {
+            simulationGenerated = false;
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// Vygeneruje novou simulaci pro zadaný seed bez tvorby náhledů.
+    /// </summary>
+    private void GenerateSimulation(SimulationSettings settings, int seed)
+    {
         simulationGenerated = false;
         currentSettings = settings;
-
         sim ??= new SimulatorUtils();
-        sim.SetSeed(settings.Seed);
+        sim.SetSeed(seed);
 
         sim.ImageRandGenerator(
             settings.HeightExternal,
@@ -58,226 +69,205 @@ public class SimulatorRunner
             settings.RefRadius,
             settings.SampleRadius);
 
-
-
-        Mat previewFull = DrawSampleImage(
-            sim.GetImages[ImageKey.SampleImage],
-            sim.GetSpots[SpotKey.RefSpot],
-            sim.GetSpots[SpotKey.SampleSpot],
-            settings.WidthInternal,
-            settings.HeightInternal);
-
-        Mat previewTrim = DrawSampleImage(
-            sim.GetImages[ImageKey.SampleImageTrim],
-            sim.GetSpots[SpotKey.RefSpotTrim],
-            sim.GetSpots[SpotKey.SampleSpotTrim],
-            settings.WidthInternal,
-            settings.HeightInternal);
-
         simulationGenerated = true;
-        return new SimulatorRunResult
-        {
-            PreviewFull = previewFull,
-            PreviewTrim = previewTrim,
-            ResultText = "Náhled vygenerován."
-        };
     }
 
     /// <summary>
-    /// Spustí algoritmus nad vygenerovanou simulací a porovná výsledky.
+    /// Spustí jedno měření a vrátí jeho náhledy a textový výsledek.
     /// </summary>
-    /// <returns>Náhledy a textový výsledek měření.</returns>
-    /// <remarks>Očekávané neúspěchy detekce vrací jako text. Výjimky propaguje volajícímu.</remarks>
-    /// <exception cref="InvalidOperationException">Simulace není připravena nebo nastal neočekávaný stav.</exception>
-    /// <exception cref="OpenCVException">Zpracování obrazu selhalo.</exception>
-    /// <exception cref="OverflowException">Simulovaný posun překročil rozsah souřadnic nebo poloměru.</exception>
     public SimulatorRunResult Run()
     {
+        RunMeasurement(true, out SimulatorRunResult? result);
+        return result!;
+    }
+
+    /// <summary>
+    /// Provede zadaný počet měření s postupně se zvyšujícím seedem.
+    /// </summary>
+    /// <param name="settings">Konfigurace a počet měření.</param>
+    /// <param name="csvPath">Cesta k výstupnímu CSV souboru.</param>
+    /// <param name="progress">Volitelné hlášení počtu dokončených pokusů.</param>
+    /// <returns>Souhrn přesnosti, úspěšnosti a časové náročnosti.</returns>
+    public string RunBatch(
+        SimulationSettings settings,
+        string csvPath,
+        IProgress<int>? progress = null)
+    {
+        ArgumentNullException.ThrowIfNull(settings);
+
+        if (settings.SimulationCount <= 0)
+            throw new ArgumentOutOfRangeException(nameof(settings.SimulationCount));
+
+        if ((long)settings.Seed + settings.SimulationCount - 1 > int.MaxValue)
+            throw new ArgumentOutOfRangeException(nameof(settings.Seed),
+                "Rozsah seedů překračuje maximální hodnotu typu int.");
+
+        if (settings.WidthExternal <= 0 || settings.HeightExternal <= 0 ||
+            settings.WidthInternal <= 0 || settings.HeightInternal <= 0 ||
+            settings.WidthInternal > settings.WidthExternal ||
+            settings.HeightInternal > settings.HeightExternal ||
+            settings.Noise < 0 || settings.Noise > 255 ||
+            settings.RefRadius < 10 || settings.SampleRadius <= 0)
+        {
+            throw new ArgumentException("Neplatná konfigurace simulace.", nameof(settings));
+        }
+
+        simulationGenerated = false;
+
+        var measurements = new List<Measurement>();
+        var failures = new Dictionary<string, int>();
+        int exceptionCount = 0;
+
+        using var writer = new StreamWriter(csvPath, false, new UTF8Encoding(true));
+        WriteCsvRow(writer,
+            "Seed", "Status", "LastError", "ExceptionType", "ExceptionMessage",
+            "X_sim_mm", "X_det_mm", "Abs_X_mm",
+            "Y_sim_mm", "Y_det_mm", "Abs_Y_mm",
+            "Z_sim_mm", "Z_det_mm", "Abs_Z_mm",
+            "Radius_sim_mm", "Radius_det_mm", "Abs_Radius_mm",
+            "RefRadius_sim_mm", "RefRadius_det_mm", "Abs_RefRadius_mm",
+            "Frames", "InsertImage_ms", "Shift_ms", "AlignerResult_ms",
+            "Total_ms", "AverageFrame_ms", "MaxFrame_ms",
+            "Noise", "SampleRadius_px", "RefRadiusMax_px",
+            "WidthExternal_px", "HeightExternal_px", "WidthInternal_px", "HeightInternal_px",
+            "AxialMovement_mm", "RangeLateral_mm", "SampleShiftXY_mm", "RadiusFactor");
+
+        for (int i = 0; i < settings.SimulationCount; i++)
+        {
+            int seed = settings.Seed + i;
+            Measurement? measurement = null;
+            Exception? exception = null;
+
+            try
+            {
+                GenerateSimulation(settings, seed);
+                measurement = RunMeasurement(false, out _);
+            }
+            catch (Exception ex) when (ex is ArgumentException ||
+                ex is InvalidOperationException || ex is OverflowException ||
+                ex is OpenCVException)
+            {
+                simulationGenerated = false;
+                exception = ex;
+            }
+
+            if (measurement != null)
+            {
+                measurements.Add(measurement);
+
+                if (!measurement.Succeeded)
+                    AddFailure(failures, measurement.LastError);
+            }
+            else
+            {
+                exceptionCount++;
+                AddFailure(failures, "Výjimka: " + exception!.GetType().Name);
+            }
+
+            WriteMeasurement(writer, seed, settings, measurement, exception);
+            writer.Flush();
+
+            progress?.Report(i + 1);
+        }
+
+        return CreateBatchSummary(settings.SimulationCount, measurements,
+            exceptionCount, failures, csvPath);
+    }
+
+    /// <summary>
+    /// Provede jedno měření a uchová číselné výsledky a naměřené časy.
+    /// </summary>
+    private Measurement RunMeasurement(bool showPreview, out SimulatorRunResult? preview)
+    {
+        preview = null;
+
         if (!simulationGenerated || sim == null || currentSettings == null)
         {
             throw new InvalidOperationException(
                 "Nejdříve je nutné vygenerovat náhled.");
         }
 
+        simulationGenerated = false;
+
         var settings = currentSettings;
-        var aligner = new OpticalElementsAligner();
+        using var aligner = new OpticalElementsAligner();
+        aligner.ImageOutputDirectory = null;
 
         int frameWidthPx = sim.GetImages[ImageKey.SampleImageTrim].Width;
 
         if (frameWidthPx <= 0)
-        {
             throw new InvalidOperationException("Snímek simulace má neplatnou šířku.");
-        }
 
         aligner.Columns = Axis.positiveX;
         aligner.Rows = Axis.positiveY;
-        aligner.AxialMovement = 5;
-        aligner.RangeLateral = 50f;
+        aligner.AxialMovement = AxialMovement;
+        aligner.RangeLateral = RangeLateral;
         aligner.Task = AligningOpticalElements.Task.confocal;
         aligner.RangelateralAngle = 1;
 
-        // Conversion of the search step from pixels to millimetres.
-        aligner.SampleShiftXY = Math.Max(1f, (settings.WidthExternal - settings.WidthInternal) / 2f)
-            * aligner.RangeLateral / frameWidthPx;
+        aligner.SampleShiftXY = GetSampleShiftXY(settings, frameWidthPx);
 
         float pxPerMm = frameWidthPx / aligner.RangeLateral;
 
-        aligner.InitSpotMap();
+        AlignError error = AlignError.Ok;
+        var sw = new Stopwatch();
+        double totalInsertTime = 0;
+        double totalShiftTime = 0;
+        double resultTime = 0;
+        double maxFrameTime = 0;
+        int frameCount = 0;
 
-        bool endProgram = false;
-        string resultText = "";
-
-        long iteration = 0;
-        long maxIterations = aligner.MaxIterations;
-
-        while (!endProgram)
+        while (error != AlignError.End)
         {
-            iteration++;
+            Mat frame = sim.GetImages[
+                aligner.GetRefSpot == null ? ImageKey.RefImageTrim : ImageKey.SampleImageTrim];
 
-            if (iteration > maxIterations)
-            {
-                resultText = "Algoritmus byl ukončen - překročen maximální počet iterací.";
+            sw.Restart();
+            aligner.InsertImage(frame);
+            sw.Stop();
+
+            double insertTime = sw.Elapsed.TotalMilliseconds;
+
+            sw.Restart();
+            error = aligner.Shift(out double x, out double y, out double z);
+            sw.Stop();
+
+            double shiftTime = sw.Elapsed.TotalMilliseconds;
+
+            totalInsertTime += insertTime;
+            totalShiftTime += shiftTime;
+            maxFrameTime = Math.Max(maxFrameTime, insertTime + shiftTime);
+            frameCount++;
+
+            if (error == AlignError.End)
                 break;
-            }
 
-            Mat imageToProcess =
-                sim.GetImages[ImageKey.SampleImageTrim];
-
-            switch (aligner.GetEvaluation)
+            if (x != 0 || y != 0)
             {
-                case AlignError.NoSpots:
-                case AlignError.TooManySpots:
+                float dx = (float)(x * pxPerMm);
+                float dy = (float)(y * pxPerMm);
 
-                    if (aligner.GetRefSpot == null)
-                    {
-                        aligner.ReferenceSpot(sim.GetImages[ImageKey.RefImageTrim]);
-                        if (aligner.GetRefSpot != null)
-                            aligner.SampleSpot(imageToProcess);
-                    }
-                    else aligner.SampleSpot(imageToProcess);
-                    break;
+                if (aligner.Columns == Axis.negativeX) dx = -dx;
+                if (aligner.Rows == Axis.negativeY) dy = -dy;
 
-                case AlignError.SampleNotFound:
-                case AlignError.SampleOnEdge:
-                    {
-                        string instruction =
-                            aligner.SampleMoveXY(imageToProcess);
-
-                        System.Diagnostics.Debug.WriteLine($"[Simulator/XY] {instruction}");
-
-                        if (aligner.GetEvaluation == AlignError.SearchExhausted)
-                        {
-                            resultText =
-                                "Prohledávaná oblast byla vyčerpána.";
-
-                            endProgram = true;
-                            break;
-                        }
-
-                        var move = aligner.LastShiftXY;
-
-                        float dx = move.X * pxPerMm;
-                        float dy = move.Y * pxPerMm;
-
-                        if (aligner.Columns == Axis.negativeX)
-                            dx = -dx;
-
-                        if (aligner.Rows == Axis.negativeY)
-                            dy = -dy;
-
-                        System.Diagnostics.Debug.WriteLine(
-                            $"[Simulator/XY] Displacement: " +
-                            $"X={dx:F4} px, Y={dy:F4} px.");
-
-                        sim.SimSampleMoveXY(dx, dy);
-
-                        aligner.SampleSpot(
-                            sim.GetImages[ImageKey.SampleImageTrim]);
-
-                        break;
-                    }
-
-                case AlignError.SearchExhausted:
-                    resultText = "Prohledávaná oblast byla vyčerpána.";
-                    endProgram = true;
-                    break;
-
-                case AlignError.RefNotFound:
-                    resultText = "Nepodařilo se detekovat referenční bod.";
-                    endProgram = true;
-                    break;
-
-                case AlignError.NoSampleShift:
-                    resultText = "Po posunu Z nebyla zaznamenána změna poloměru.";
-                    endProgram = true;
-                    break;
-
-                case AlignError.MissingZ:
-                    {
-                        Spot? sampleBeforeMove = aligner.GetSampleSpot;
-                        if (sampleBeforeMove == null) throw new InvalidOperationException("Missing sample before axial movement.");
-
-                        sim.SimSampleMoveZ(aligner.GetSampleShiftZ);
-
-                        Mat shiftedImage =
-                            sim.GetImages[ImageKey.SampleImageTrim];
-
-                        aligner.SampleSpot(shiftedImage);
-
-                        if (aligner.GetEvaluation != AlignError.MissingZ)
-                        {
-                            Debug.WriteLine(
-                                $"[Simulator/Z] Returning to processing: {aligner.GetEvaluation}");
-
-                            break;
-                        }
-
-                        Spot? sampleAfterMove = aligner.GetSampleSpot;
-
-                        if (sampleAfterMove == null ||
-                            ReferenceEquals(sampleBeforeMove, sampleAfterMove))
-                        {
-                            resultText = "Po posunu v ose Z se nepodařilo znovu detekovat vzorek.";
-                            endProgram = true;
-                            break;
-                        }
-
-                        if (aligner.GetEvaluation == AlignError.SampleOnEdge)
-                        {
-                            Debug.WriteLine(
-                                "[Simulator/Z] Sample on edge after axial movement. Returning to XY alignment.");
-
-                            break;
-                        }
-                        aligner.SampleMoveZ(shiftedImage);
-
-                        if (aligner.GetEvaluation != AlignError.Ok)
-                        {
-                            resultText = $"Z nelze určit: {aligner.GetEvaluation}.";
-                            endProgram = true;
-                        }
-
-                        break;
-                    }
-
-                case AlignError.Ok:
-
-                    endProgram = true;
-                    break;
-
-                default:
-                    throw new InvalidOperationException($"Neočekávaný stav algoritmu: {aligner.GetEvaluation}.");
+                sim.SimSampleMoveXY(dx, dy);
             }
+
+            if (z != 0)
+                sim.SimSampleMoveZ((float)z);
         }
 
-        if (string.IsNullOrEmpty(resultText))
+        CorrectionValues? reference = null;
+        CorrectionValues? detected = null;
+
+        if (aligner.Succeeded)
         {
-            var sb = new StringBuilder();
+            sw.Restart();
+            var result = aligner.AlignerResult();
+            sw.Stop();
+            resultTime = sw.Elapsed.TotalMilliseconds;
 
-            sb.AppendLine("Simulace (referenční hodnoty):");
-
-            AppendSpotResult(
-                sb,
+            reference = GetReferenceValues(
                 sim.GetSpots[SpotKey.SampleSpotTrim],
                 sim.GetSpots[SpotKey.RefSpotTrim],
                 aligner.RangeLateral,
@@ -285,58 +275,39 @@ public class SimulatorRunner
                 aligner.Columns,
                 aligner.Rows);
 
-            sb.AppendLine();
-            sb.AppendLine("Výsledek detekce:");
+            detected = new CorrectionValues(
+                result.X, result.Y, result.Z, result.Radius, result.RefRadius);
 
-            if (aligner.GetEvaluation == AlignError.Ok && aligner.GetSampleSpot != null &&
-                aligner.GetRefSpot != null)
+            if (!reference.Value.ToArray().All(double.IsFinite) ||
+                !detected.Value.ToArray().All(double.IsFinite) ||
+                !detected.Value.AbsoluteError(reference.Value).ToArray().All(double.IsFinite))
             {
-                sb.Append(aligner.AlignerResult(frameWidthPx));
+                throw new InvalidOperationException("Měření poskytlo neplatnou číselnou hodnotu.");
             }
-            else
-            {
-                sb.AppendLine("Aligner selhal.");
-            }
-
-            resultText = sb.ToString();
         }
 
-        Mat previewFull = DrawSampleImage(
-            sim.GetImages[ImageKey.SampleImage],
-            sim.GetSpots[SpotKey.RefSpot],
-            sim.GetSpots[SpotKey.SampleSpot],
-            settings.WidthInternal,
-            settings.HeightInternal);
+        var measurement = new Measurement(
+            aligner.LastError.ToString(), reference, detected, frameCount,
+            totalInsertTime, totalShiftTime, resultTime, maxFrameTime);
 
-        Mat previewTrim = DrawSampleImage(
-            sim.GetImages[ImageKey.SampleImageTrim],
-            sim.GetSpots[SpotKey.RefSpotTrim],
-            sim.GetSpots[SpotKey.SampleSpotTrim],
-            settings.WidthInternal,
-            settings.HeightInternal);
-
-        return new SimulatorRunResult
+        if (showPreview)
         {
-            PreviewFull = previewFull,
-            PreviewTrim = previewTrim,
-            ResultText = resultText
-        };
+            string resultText = CreateResultText(measurement);
+
+            if (aligner.SavedImagesDirectory != null)
+                resultText += Environment.NewLine + $"Snímky: {aligner.SavedImagesDirectory}";
+
+            preview = CreatePreview(settings, aligner.GetRefSpot,
+                aligner.GetSampleSpot, resultText, true);
+        }
+
+        return measurement;
     }
 
     /// <summary>
-    /// Připojí skutečné simulované hodnoty v milimetrech.
+    /// Vypočítá z referenčních dat simulátoru skutečné korekční posuny a poloměry.
     /// </summary>
-    /// <param name="sb">Cílový textový buffer.</param>
-    /// <param name="sampleSpot">Bod vzorku.</param>
-    /// <param name="refSpot">Referenční bod.</param>
-    /// <param name="rangeLateralMm">Rozsah snímku v mm.</param>
-    /// <param name="frameWidthPx">Šířka snímku v pixelech.</param>
-    /// <param name="columns">Orientace osy X.</param>
-    /// <param name="rows">Orientace osy Y.</param>
-    /// <exception cref="ArgumentNullException">Chybí buffer nebo bod.</exception>
-    /// <exception cref="ArgumentOutOfRangeException">Neplatná šířka nebo rozsah.</exception>
-    private static void AppendSpotResult(
-        StringBuilder sb,
+    private static CorrectionValues GetReferenceValues(
         Spot sampleSpot,
         Spot refSpot,
         float rangeLateralMm,
@@ -344,41 +315,308 @@ public class SimulatorRunner
         Axis columns,
         Axis rows)
     {
-        ArgumentNullException.ThrowIfNull(sb);
         ArgumentNullException.ThrowIfNull(sampleSpot);
         ArgumentNullException.ThrowIfNull(refSpot);
 
         if (frameWidthPx <= 0)
-        {
             throw new ArgumentOutOfRangeException(nameof(frameWidthPx));
-        }
+
         if (!float.IsFinite(rangeLateralMm) || rangeLateralMm <= 0)
-        {
             throw new ArgumentOutOfRangeException(nameof(rangeLateralMm));
-        }
 
         float xMm = (sampleSpot.GetCoordX - refSpot.GetCoordX) * rangeLateralMm / frameWidthPx;
         float yMm = (sampleSpot.GetCoordY - refSpot.GetCoordY) * rangeLateralMm / frameWidthPx;
 
-        if (columns == Axis.negativeX)
+        if (columns == Axis.negativeX) xMm = -xMm;
+        if (rows == Axis.negativeY) yMm = -yMm;
+
+        return new CorrectionValues(
+            -xMm,
+            -yMm,
+            -sampleSpot.GetCoordZ,
+            sampleSpot.GetRadius * RadiusFactor * rangeLateralMm / frameWidthPx,
+            refSpot.GetRadius * RadiusFactor * rangeLateralMm / frameWidthPx);
+    }
+
+    private static float GetSampleShiftXY(SimulationSettings settings, int frameWidthPx)
+    {
+        return Math.Max(1f, (settings.WidthExternal - settings.WidthInternal) / 2f)
+            * RangeLateral / frameWidthPx;
+    }
+
+    /// <summary>
+    /// Vytvoří náhledy v souřadnicích celého obrazu a výřezu.
+    /// </summary>
+    private SimulatorRunResult CreatePreview(
+        SimulationSettings settings,
+        Spot? refSpot,
+        Spot? sampleSpot,
+        string resultText,
+        bool showRadius)
+    {
+        Mat fullImage = sim!.GetImages[ImageKey.SampleImage];
+        Mat trimImage = sim.GetImages[ImageKey.SampleImageTrim];
+
+        int offsetX = (fullImage.Width - trimImage.Width) / 2;
+        int offsetY = (fullImage.Height - trimImage.Height) / 2;
+
+        Mat previewFull = DrawSampleImage(fullImage, refSpot, sampleSpot,
+            settings.WidthInternal, settings.HeightInternal, offsetX, offsetY, showRadius);
+
+        try
         {
-            xMm = -xMm;
+            Mat previewTrim = DrawSampleImage(trimImage, refSpot, sampleSpot,
+                settings.WidthInternal, settings.HeightInternal, showRadius: showRadius);
+
+            return new SimulatorRunResult
+            {
+                PreviewFull = previewFull,
+                PreviewTrim = previewTrim,
+                ResultText = resultText
+            };
         }
-        if (rows == Axis.negativeY)
+        catch
         {
-            yMm = -yMm;
+            previewFull.Dispose();
+            throw;
+        }
+    }
+
+    private string CreateResultText(Measurement measurement)
+    {
+        var sb = new StringBuilder();
+
+        if (measurement.Succeeded)
+        {
+            sb.AppendLine("Simulace (referenční korekční posuny):");
+            AppendValues(sb, measurement.Reference!.Value,
+                sim!.GetSpots[SpotKey.SampleSpotTrim], sim.GetSpots[SpotKey.RefSpotTrim]);
+
+            sb.AppendLine();
+            sb.AppendLine("Výsledek detekce (korekční posuny):");
+            AppendValues(sb, measurement.Detected!.Value);
+
+            sb.AppendLine();
+            sb.AppendLine("Absolutní odchylky:");
+            AppendValues(sb, measurement.Detected.Value.AbsoluteError(measurement.Reference.Value));
+        }
+        else
+        {
+            sb.AppendLine($"Měření ukončeno bez výsledku: {measurement.LastError}.");
         }
 
+        sb.AppendLine();
+        sb.AppendLine("Časová náročnost:");
+        sb.AppendLine($"Počet snímků: {measurement.FrameCount}");
+        sb.AppendLine($"InsertImage: {measurement.InsertTime:F3} ms");
+        sb.AppendLine($"Shift: {measurement.ShiftTime:F3} ms");
+        sb.AppendLine($"AlignerResult: {measurement.ResultTime:F3} ms");
+        sb.AppendLine($"Celkový čas: {measurement.TotalTime:F3} ms");
+        sb.AppendLine($"Průměr na snímek: {measurement.AverageFrameTime:F3} ms");
+        sb.AppendLine($"Maximum na snímek: {measurement.MaxFrameTime:F3} ms");
 
-        float zMm = sampleSpot.GetCoordZ;
-        float radiusMm = sampleSpot.GetRadius * rangeLateralMm / frameWidthPx;
-        float refRadiusMm = refSpot.GetRadius * rangeLateralMm / frameWidthPx;
+        return sb.ToString();
+    }
 
-        sb.AppendLine($"X: {xMm:F4} mm");
-        sb.AppendLine($"Y: {yMm:F4} mm");
-        sb.AppendLine($"Z: {zMm:F4} mm");
-        sb.AppendLine($"Poloměr: {radiusMm:F4} mm ({sampleSpot.GetRadius:0.##} px)");
-        sb.AppendLine($"Poloměr Ref: {refRadiusMm:F4} mm ({refSpot.GetRadius:0.##} px)");
+    private static void AppendValues(
+        StringBuilder sb, CorrectionValues value, Spot? sample = null, Spot? reference = null)
+    {
+        sb.AppendLine($"X: {value.X:F4} mm");
+        sb.AppendLine($"Y: {value.Y:F4} mm");
+        sb.AppendLine($"Z: {value.Z:F4} mm");
+        sb.AppendLine($"Poloměr: {value.Radius:F4} mm" +
+            (sample != null ? $" ({sample.GetRadius * RadiusFactor:0.##} px)" : ""));
+        sb.AppendLine($"Poloměr Ref: {value.RefRadius:F4} mm" +
+            (reference != null ? $" ({reference.GetRadius * RadiusFactor:0.##} px)" : ""));
+    }
+
+    /// <summary>
+    /// Uloží číselné výsledky a stav jednoho měření do CSV.
+    /// </summary>
+    private static void WriteMeasurement(
+        StreamWriter writer, int seed, SimulationSettings settings,
+        Measurement? measurement, Exception? exception)
+    {
+        var fields = new List<object?>
+        {
+            seed,
+            exception != null ? "Exception" : measurement!.Succeeded ? "Ok" : "Failed",
+            measurement?.LastError,
+            exception?.GetType().Name,
+            exception?.Message
+        };
+
+        if (measurement?.Reference is CorrectionValues reference &&
+            measurement.Detected is CorrectionValues detected)
+        {
+            double[] expected = reference.ToArray();
+            double[] actual = detected.ToArray();
+            double[] errors = detected.AbsoluteError(reference).ToArray();
+
+            for (int i = 0; i < expected.Length; i++)
+            {
+                fields.Add(expected[i]);
+                fields.Add(actual[i]);
+                fields.Add(errors[i]);
+            }
+        }
+        else
+        {
+            for (int i = 0; i < 15; i++)
+                fields.Add(null);
+        }
+
+        fields.AddRange(new object?[]
+        {
+            measurement?.FrameCount, measurement?.InsertTime, measurement?.ShiftTime,
+            measurement?.ResultTime, measurement?.TotalTime, measurement?.AverageFrameTime,
+            measurement?.MaxFrameTime,
+            settings.Noise, settings.SampleRadius, settings.RefRadius,
+            settings.WidthExternal, settings.HeightExternal,
+            settings.WidthInternal, settings.HeightInternal,
+            AxialMovement, RangeLateral, GetSampleShiftXY(settings, settings.WidthInternal),
+            RadiusFactor
+        });
+
+        WriteCsvRow(writer, fields.ToArray());
+    }
+
+    private static void WriteCsvRow(StreamWriter writer, params object?[] fields)
+    {
+        var culture = CultureInfo.GetCultureInfo("cs-CZ");
+
+        writer.WriteLine(string.Join(";", fields.Select(field =>
+        {
+            string value = field switch
+            {
+                double d => d.ToString("R", culture),
+                float f => f.ToString("R", culture),
+                IFormattable formattable => formattable.ToString(null, culture),
+                null => "",
+                _ => field.ToString() ?? ""
+            };
+
+            return "\"" + value.Replace("\"", "\"\"") + "\"";
+        })));
+    }
+
+    private static void AddFailure(Dictionary<string, int> failures, string reason)
+    {
+        failures.TryGetValue(reason, out int count);
+        failures[reason] = count + 1;
+    }
+
+    /// <summary>
+    /// Vyhodnotí přesnost platných výsledků a četnost neúspěšných měření.
+    /// </summary>
+    private static string CreateBatchSummary(
+        int count, List<Measurement> measurements,
+        int exceptionCount, Dictionary<string, int> failures, string csvPath)
+    {
+        var successful = measurements.Where(m => m.Succeeded).ToArray();
+        var sb = new StringBuilder();
+
+        sb.AppendLine("Hromadné testování (konfokální režim):");
+        sb.AppendLine($"Počet simulací: {count}");
+        sb.AppendLine($"Úspěšná měření: {successful.Length}");
+        sb.AppendLine($"Neúspěšná měření (LastError): {measurements.Count - successful.Length}");
+        sb.AppendLine($"Výjimky: {exceptionCount}");
+        sb.AppendLine($"Úspěšnost: {100.0 * successful.Length / count:F2} %");
+
+        if (failures.Count > 0)
+        {
+            sb.AppendLine();
+            sb.AppendLine("Příčiny neúspěchu:");
+
+            foreach (var failure in failures.OrderByDescending(f => f.Value))
+                sb.AppendLine($"{failure.Key}: {failure.Value}");
+        }
+
+        sb.AppendLine();
+        sb.AppendLine($"Přesnost úspěšných měření [mm], n = {successful.Length}:");
+
+        if (successful.Length > 0)
+        {
+            var errors = successful.Select(m =>
+                m.Detected!.Value.AbsoluteError(m.Reference!.Value).ToArray()).ToArray();
+
+            string[] names = { "X", "Y", "Z", "Poloměr", "Poloměr ref." };
+
+            sb.AppendLine($"{"Parametr",-14} {"MAE",10} {"RMSE",10} {"Maximum",10} {"Směr.odch.",10}");
+
+            for (int i = 0; i < names.Length; i++)
+            {
+                double[] values = errors.Select(e => e[i]).ToArray();
+                double mae = values.Average();
+                double rmse = Math.Sqrt(values.Average(v => v * v));
+                double max = values.Max();
+
+                string deviation = values.Length > 1
+                    ? Math.Sqrt(values.Sum(v => (v - mae) * (v - mae)) /
+                        (values.Length - 1)).ToString("F4")
+                    : "—";
+
+                sb.AppendLine($"{names[i],-14} {mae,10:F4} {rmse,10:F4} {max,10:F4} {deviation,10}");
+            }
+        }
+        else
+        {
+            sb.AppendLine("Žádné platné měření.");
+        }
+
+        sb.AppendLine();
+        sb.AppendLine("Časová náročnost (měření ukončená bez výjimky):");
+        sb.AppendLine($"Počet měření s úplným časem: {measurements.Count}");
+
+        if (measurements.Count > 0)
+        {
+            long frames = measurements.Sum(m => (long)m.FrameCount);
+            double processingTime = measurements.Sum(m => m.InsertTime + m.ShiftTime);
+
+            sb.AppendLine($"Počet snímků: {frames}");
+            sb.AppendLine($"Průměr InsertImage na měření: {measurements.Average(m => m.InsertTime):F3} ms");
+            sb.AppendLine($"Průměr Shift na měření: {measurements.Average(m => m.ShiftTime):F3} ms");
+
+            if (successful.Length > 0)
+                sb.AppendLine($"Průměr AlignerResult při úspěchu: {successful.Average(m => m.ResultTime):F3} ms");
+
+            sb.AppendLine($"Průměr celkem na měření: {measurements.Average(m => m.TotalTime):F3} ms");
+            sb.AppendLine($"Maximum celkem na měření: {measurements.Max(m => m.TotalTime):F3} ms");
+
+            if (frames > 0)
+                sb.AppendLine($"Průměr na snímek: {processingTime / frames:F3} ms");
+
+            sb.AppendLine($"Maximum na snímek: {measurements.Max(m => m.MaxFrameTime):F3} ms");
+        }
+
+        sb.AppendLine();
+        sb.AppendLine($"CSV: {Path.GetFullPath(csvPath)}");
+
+        return sb.ToString();
+    }
+
+    private readonly record struct CorrectionValues(
+        double X, double Y, double Z, double Radius, double RefRadius)
+    {
+        public double[] ToArray() => new[] { X, Y, Z, Radius, RefRadius };
+
+        public CorrectionValues AbsoluteError(CorrectionValues reference) => new(
+            Math.Abs(X - reference.X),
+            Math.Abs(Y - reference.Y),
+            Math.Abs(Z - reference.Z),
+            Math.Abs(Radius - reference.Radius),
+            Math.Abs(RefRadius - reference.RefRadius));
+    }
+
+    private sealed record Measurement(
+        string LastError, CorrectionValues? Reference, CorrectionValues? Detected,
+        int FrameCount, double InsertTime, double ShiftTime, double ResultTime, double MaxFrameTime)
+    {
+        public bool Succeeded => Reference.HasValue && Detected.HasValue;
+        public double TotalTime => InsertTime + ShiftTime + ResultTime;
+        public double AverageFrameTime => FrameCount > 0
+            ? (InsertTime + ShiftTime) / FrameCount
+            : 0;
     }
 
     /// <summary>
@@ -389,6 +627,9 @@ public class SimulatorRunner
     /// <param name="spotSample">Bod vzorku, případně null.</param>
     /// <param name="wInternal">Šířka výřezu.</param>
     /// <param name="hInternal">Výška výřezu.</param>
+    /// <param name="offsetX">Posunutí souřadnic v ose X.</param>
+    /// <param name="offsetY">Posunutí souřadnic v ose Y.</param>
+    /// <param name="showRadius">Určuje vykreslení poloměrů bodů.</param>
     /// <returns>Nový snímek vlastněný volajícím.</returns>
     /// <exception cref="ArgumentNullException">Snímek je null.</exception>
     /// <exception cref="ArgumentException">Neplatný formát snímku.</exception>
@@ -399,7 +640,10 @@ public class SimulatorRunner
         Spot? spotRef,
         Spot? spotSample,
         int wInternal,
-        int hInternal)
+        int hInternal,
+        int offsetX = 0,
+        int offsetY = 0,
+        bool showRadius = false)
     {
         ArgumentNullException.ThrowIfNull(imageSample);
         if (imageSample.Empty() || imageSample.Depth() != MatType.CV_8U ||
@@ -418,41 +662,59 @@ public class SimulatorRunner
 
         var img = imageSample.Channels() == 1 ? imageSample.CvtColor(ColorConversionCodes.GRAY2BGR) : imageSample.Clone();
 
-        int wExternal = img.Width;
-        int hExternal = img.Height;
-        int borderW = (wExternal - wInternal) / 2;
-        int borderH = (hExternal - hInternal) / 2;
-
-        if (borderW >= 0 && borderH >= 0)
+        try
         {
-            Cv2.Rectangle(
-                img,
-                new Rect(borderW, borderH, wInternal, hInternal),
-                new Scalar(0, 255, 0),
-                1);
-        }
+            int wExternal = img.Width;
+            int hExternal = img.Height;
+            int borderW = (wExternal - wInternal) / 2;
+            int borderH = (hExternal - hInternal) / 2;
 
-        if (spotRef != null)
+            if (borderW >= 0 && borderH >= 0)
+            {
+                Cv2.Rectangle(
+                    img,
+                    new Rect(borderW, borderH, wInternal, hInternal),
+                    new Scalar(0, 255, 0),
+                    1);
+            }
+
+            if (spotRef != null)
+            {
+                var center = new Point(
+                    spotRef.GetCoordX + offsetX,
+                    spotRef.GetCoordY + offsetY);
+
+                Cv2.Circle(img, center, 2, new Scalar(0, 0, 255), -1);
+
+                if (showRadius)
+                {
+                    Cv2.Circle(img, center, spotRef.GetRadius,
+                        new Scalar(0, 0, 255), 1);
+                }
+            }
+
+            if (spotSample != null)
+            {
+                var center = new Point(
+                    spotSample.GetCoordX + offsetX,
+                    spotSample.GetCoordY + offsetY);
+
+                Cv2.Circle(img, center, 2, new Scalar(255, 0, 0), -1);
+
+                if (showRadius)
+                {
+                    Cv2.Circle(img, center, spotSample.GetRadius,
+                        new Scalar(255, 0, 0), 1);
+                }
+            }
+
+            return img;
+        }
+        catch
         {
-            Cv2.Circle(
-                img,
-                new Point(spotRef.GetCoordX, spotRef.GetCoordY),
-                5,
-                new Scalar(0, 0, 255),
-                -1);
+            img.Dispose();
+            throw;
         }
-
-        if (spotSample != null)
-        {
-            Cv2.Circle(
-                img,
-                new Point(spotSample.GetCoordX, spotSample.GetCoordY),
-                5,
-                new Scalar(255, 0, 0),
-                -1);
-        }
-
-        return img;
     }
 }
 

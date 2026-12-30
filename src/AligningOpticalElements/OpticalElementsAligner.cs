@@ -1,6 +1,4 @@
-﻿using System.Diagnostics;
-using OpenCvSharp;
-using System.Text;
+﻿using OpenCvSharp;
 
 namespace AligningOpticalElements;
 
@@ -17,7 +15,10 @@ public enum AlignError
     SampleNotFound,
     SampleOnEdge,
     NoSampleShift,
-    MissingZ
+    MissingZ,
+    End,
+    IterationLimit,
+    ProcessingFailed
 }
 
 /// <summary>
@@ -68,8 +69,9 @@ public enum Task
 /// <summary>
 /// Zpracovává obrazová data a určuje polohu optických elementů.
 /// </summary>
-public class OpticalElementsAligner
+public class OpticalElementsAligner : IDisposable
 {
+    private readonly AlignmentController runner;
     private int numOfFirstSpots;
     private bool allSpotsOnImage = false;
     private int thresholdOffset = 0;
@@ -83,9 +85,9 @@ public class OpticalElementsAligner
     /// </summary>
     public int GetStateOfPosition => stateOfShiftXY;
     private float sampleShiftXY = 5;
-    private float rangeLateral = 50;//mm range -1 to 1
-    private float rangeLateralAngle = 1;//deg range -1 to 1
-    private float axialMovement = 1;//mm default
+    private float rangeLateral = 50;
+    private float rangeLateralAngle = 1;
+    private float axialMovement = 1;
     private Axis columns = Axis.positiveX;
     private Axis rows = Axis.positiveY;
     private Task task = Task.confocal;
@@ -105,19 +107,59 @@ public class OpticalElementsAligner
     /// </summary>
     private bool RequiresZ => task == Task.confocal || task == Task.ce;
     private (float Y, float X)[] shiftArea = Array.Empty<(float Y, float X)>();
-    private (float X, float Y) lastShiftXY;
-    /// <summary>
-    /// Poslední požadovaný posun v osách X a Y.
-    /// </summary>
-    public (float X, float Y) LastShiftXY => lastShiftXY;
     /// <summary>
     /// Vytvoří instanci algoritmu a připraví vyhledávací oblast.
     /// </summary>
     public OpticalElementsAligner()
     {
         shiftArea = shiftAreaFiller();
+        runner = new AlignmentController(this);
     }
-    //settings start
+
+    /// <summary>Kořenová složka diagnostických snímků; null ukládání vypne.</summary>
+    public string? ImageOutputDirectory
+    {
+        get => runner.ImageOutputDirectory;
+        set => runner.ImageOutputDirectory = value;
+    }
+
+    /// <summary>Složka aktuálního měření vytvořená po zpracování prvního snímku.</summary>
+    public string? SavedImagesDirectory => runner.SavedImagesDirectory;
+
+    /// <summary>Poslední stav měření, včetně příčiny neúspěšného ukončení.</summary>
+    public AlignError LastError => runner.LastError;
+
+    /// <summary>Určuje, zda bylo měření ukončeno úspěšně.</summary>
+    public bool Succeeded => runner.Succeeded;
+
+    /// <summary>Převezme nový snímek (první je reference bez vzorku). Uchová vlastní kopii.</summary>
+    public void InsertImage(Mat img)
+    {
+        ValidateImage(img);
+        runner.InsertImage(img);
+    }
+
+    /// <summary>Kompatibilní název podle ukázky rozhraní v zadání.</summary>
+    public void InserImage(Mat img) => InsertImage(img);
+
+    /// <summary>
+    /// Zpracuje právě jeden dodaný snímek a vrátí relativní pohyb.
+    /// Po End se neprovádí žádný pohyb; LastError odlišuje úspěch a neúspěch.
+    /// </summary>
+    public AlignError Shift(out double x, out double y, out double z)
+        => runner.Shift(out x, out y, out z);
+
+    /// <summary>
+    /// Vrátí konečné korekční posuny a poloměry po úspěšném dokončení měření.
+    /// </summary>
+    /// <returns>Korekční posuny X, Y, Z a poloměry vzorku a reference.</returns>
+    /// <exception cref="InvalidOperationException">Výsledek není k dispozici.</exception>
+    public (double X, double Y, double Z, double Radius, double RefRadius) AlignerResult()
+        => runner.AlignerResult();
+
+    /// <summary>Uvolní vlastní kopii dosud nezpracovaného snímku.</summary>
+    public void Dispose() => runner.Dispose();
+
     /// <summary>
     /// Laterální rozsah obrazu v milimetrech.
     /// </summary>
@@ -239,7 +281,6 @@ public class OpticalElementsAligner
         get => sampleShiftXY;
         set => sampleShiftXY = Positive(value, nameof(value));
     }
-    //settings end
 
     /// <summary>
     /// Získá aktuálně detekovanou hranici obrazu.
@@ -292,7 +333,6 @@ public class OpticalElementsAligner
                     shiftAreaToFill[index++] = (m, n);
                 }
 
-                //90degree
                 if (n == 0)
                 {
                     n = m;
@@ -306,7 +346,6 @@ public class OpticalElementsAligner
 
                 k++;
 
-                //first 3.
                 if (k >= 3 && k % 2 == 1)
                 {
                     layerInterval--;
@@ -315,20 +354,6 @@ public class OpticalElementsAligner
         }
 
         Array.Reverse(shiftAreaToFill);
-
-        Debug.WriteLine("========== SEARCH AREA ==========");
-        Debug.WriteLine($"Shift layers: {shiftLayers}");
-        Debug.WriteLine($"Sample shift XY: {sampleShiftXY}");
-        Debug.WriteLine($"Array length: {shiftAreaToFill.Length}");
-
-        for (int i = 0; i < shiftAreaToFill.Length; i++)
-        {
-            Debug.WriteLine(
-                $"[{i}] Y = {shiftAreaToFill[i].Y}, " +
-                $"X = {shiftAreaToFill[i].X}");
-        }
-
-        Debug.WriteLine("=================================");
 
         return shiftAreaToFill;
     }
@@ -342,20 +367,19 @@ public class OpticalElementsAligner
     /// </summary>
     public Spot? GetSampleSpot => spotMap.TryGetValue(SpotKeyA.SampleSpot, out var s) ? s : null;
 
-
     /// <summary>
-    /// Sdílená konfigurace parametrů zpracování obrazu.
+    /// Konfigurace parametrů zpracování obrazu pro tuto instanci.
     /// </summary>
-    public static Settings settings = new Settings(
-       20,
-       16,
-       3,
-       0.05f,
-       0.01f,
-       5,
-       3,
-       MorphShapes.Rect,
-       MorphShapes.Ellipse
+    public Settings settings = new Settings(
+        2,
+        16,
+        3,
+        0.05f,
+        0.01f,
+        5,
+        3,
+        MorphShapes.Rect,
+        MorphShapes.Ellipse
     );
     /// <summary>
     /// Ověří konečnou kladnou hodnotu.
@@ -442,7 +466,6 @@ public class OpticalElementsAligner
         isZCalculated = false;
         stateOfShiftXY = 0;
         thresholdOffset = 0;
-        lastShiftXY = (0, 0);
         spotOnBorder = SpotOnBorder.None;
         evaluation = AlignError.NoSpots;
 
@@ -564,29 +587,20 @@ public class OpticalElementsAligner
             return;
         }
 
-        foreach (Spot detected in spots)
-        {
-            Debug.WriteLine(
-                $"[Detection] Detected spot: X={detected.GetCoordX}, " +
-                $"Y={detected.GetCoordY}, R={detected.GetRadius}");
-        }
-        Debug.WriteLine($"[Detection] Detected spots: {spots.Count}");
-
         if (spots.Count == 0)
         {
-            Debug.WriteLine("[Detection] No spots detected.");
+
             AlignTest();
             return;
         }
         if (spots.Count == 1)
         {
-            Debug.WriteLine("[Detection] Only one spot detected.");
+
             AlignTest();
             return;
         }
         if (spots.Count == 2)
         {
-            Debug.WriteLine("[Detection] Two spots detected.");
 
             for (int i = 0; i < spots.Count; i++)
             {
@@ -624,22 +638,18 @@ public class OpticalElementsAligner
                 if (Unit1SpotCheck < 9 || Unit2SpotCheck < 9)
                 {
                     spotMap[SpotKeyA.ParSpot] = spots[i];
-                    Debug.WriteLine("[Detection] Parasitic spot identified.");
+
                 }
                 else
                 {
                     spotMap[SpotKeyA.SampleSpot] = spots[i];
 
-                    Debug.WriteLine(
-                        $"[Detection] Sample spot: X={spots[i].GetCoordX}, " +
-                        $"Y={spots[i].GetCoordY}, " +
-                        $"R={spots[i].GetRadius}");
                 }
             }
         }
         if (spots.Count == 3)
         {
-            Debug.WriteLine("[Detection] Three spots detected.");
+
             for (int i = 0; i < spots.Count; i++)
             {
                 double dxRef = spotMap[SpotKeyA.RefSpot].GetCoordX - spots[i].GetCoordX;
@@ -678,7 +688,7 @@ public class OpticalElementsAligner
                 }
                 else
                 {
-                    Debug.WriteLine($"[Detection] Sample spot: X={spots[i].GetCoordX}, Y={spots[i].GetCoordY}, R={spots[i].GetRadius}");
+
                     spotMap[SpotKeyA.SampleSpot] = spots[i];
 
                 }
@@ -711,38 +721,28 @@ public class OpticalElementsAligner
             {
                 spotMap[SpotKeyA.SampleSpot] = spot;
 
-                Debug.WriteLine(
-                    $"[Detection/CE] Sample spot: R={spot.GetRadius}");
-
                 return;
             }
         }
     }
+
     /// <summary>
-    /// Určí další vyhledávací nebo korekční posun vzorku.
+    /// Určí další vyhledávací nebo korekční posun vzorku
+    /// v osách X a Y a aktualizuje stav měření.
     /// </summary>
-    /// <param name="img">Snímek předaný volajícím; aktuální implementace jej přímo nepoužívá.</param>
-    /// <returns>Textová instrukce k posunu nebo informace o vyčerpání prohledávání.</returns>
-    public string SampleMoveXY(Mat img)
+    /// <returns>Relativní posuny X a Y v milimetrech nebo stupních; při vyčerpání prohledávání (0, 0).</returns>
+    /// <remarks>
+    /// Při vyčerpání prohledávací oblasti nastaví stav SearchExhausted.
+    /// </remarks>
+    public (float X, float Y) SampleMoveXY()
     {
         AlignTest();
-
-        float range = task == Task.flat
-            ? rangeLateralAngle
-            : rangeLateral;
-
-        string unit = task == Task.flat ? "°" : " mm";
 
         float dx = 0;
         float dy = 0;
 
-        lastShiftXY = (0, 0);
-
         if (spotOnBorder != SpotOnBorder.None)
         {
-            Debug.WriteLine(
-                $"[AlignXY] Spot detected at image boundary: {spotOnBorder}.");
-
             switch (spotOnBorder)
             {
                 case SpotOnBorder.Left:
@@ -768,17 +768,8 @@ public class OpticalElementsAligner
             if (rows == Axis.negativeY)
                 dy = -dy;
 
-            lastShiftXY = (dx, dy);
-
-            Debug.WriteLine(
-                $"[AlignXY] Boundary correction: " +
-                $"X={dx:F4}{unit}, Y={dy:F4}{unit}.");
-
             AlignTest();
-
-            return $"Detekován bod na hranici obrazu. " +
-                   $"Proveďte korekční posun vzorku: " +
-                   $"X = {dx:F4}{unit}, Y = {dy:F4}{unit}.";
+            return (dx, dy);
         }
 
         if (spots.Count == 3 && !allSpotsOnImage)
@@ -786,42 +777,18 @@ public class OpticalElementsAligner
             stateOfShiftXY = 0;
             sampleShiftXY /= 4f;
             allSpotsOnImage = true;
-
-            Debug.WriteLine(
-                $"[AlignXY] Three spots detected. " +
-                $"Search step reduced to {sampleShiftXY:F4}{unit}.");
         }
         else if (spots.Count != 3 && allSpotsOnImage)
         {
             stateOfShiftXY = 0;
             sampleShiftXY *= 4f;
             allSpotsOnImage = false;
-
-            Debug.WriteLine(
-                $"[AlignXY] Number of detected spots changed. " +
-                $"Search step increased to {sampleShiftXY:F4}{unit}.");
         }
 
-        if (shiftArea == null || shiftArea.Length == 0)
+        if (shiftArea == null || stateOfShiftXY >= shiftArea.Length)
         {
-            Debug.WriteLine(
-                "[AlignXY] Search area has not been initialized.");
-
             evaluation = AlignError.SearchExhausted;
-
-            return "Prohledávaná oblast nebyla inicializována.";
-        }
-
-        if (stateOfShiftXY >= shiftArea.Length)
-        {
-            Debug.WriteLine(
-                $"[AlignXY] Search exhausted. " +
-                $"Total search steps: {shiftArea.Length}.");
-
-            evaluation = AlignError.SearchExhausted;
-
-            return "Prohledávání oblasti bylo ukončeno. " +
-                   "Všechny dostupné vyhledávací pozice byly vyčerpány.";
+            return (0, 0);
         }
 
         dx = shiftArea[stateOfShiftXY].X * sampleShiftXY;
@@ -837,18 +804,12 @@ public class OpticalElementsAligner
             dy = -dy;
         }
 
-        lastShiftXY = (dx, dy);
-
-        Debug.WriteLine(
-            $"[AlignXY] Search step {stateOfShiftXY + 1}/{shiftArea.Length}: " +
-            $"X={dx:F4}{unit}, Y={dy:F4}{unit}.");
-
         stateOfShiftXY++;
 
         AlignTest();
-
-        return $"Proveďte posun vzorku: " + $"X = {dx:F4}{unit}, Y = {dy:F4}{unit}.";
+        return (dx, dy);
     }
+
     /// <summary>
     /// Vypočítá axiální vzdálenost ze změny poloměru po známém posunu.
     /// </summary>
@@ -865,7 +826,7 @@ public class OpticalElementsAligner
             spotMap[SpotKeyA.RefSpot] == null)
         {
             evaluation = GetRefSpot == null ? AlignError.RefNotFound : GetSampleSpot == null ? AlignError.SampleNotFound : AlignError.NoSampleShift;
-            Debug.WriteLine("[AlignZ] Missing reference, current or previous sample spot.");
+
             return;
         }
 
@@ -873,27 +834,17 @@ public class OpticalElementsAligner
         Spot sample = spotMap[SpotKeyA.SampleSpot];
         Spot reference = spotMap[SpotKeyA.RefSpot];
 
-        Debug.WriteLine($"[AlignZ] Previous sample: X={sampleOld.GetCoordX}, Y={sampleOld.GetCoordY}, R={sampleOld.GetRadius}");
-        Debug.WriteLine($"[AlignZ] Current sample: X={sample.GetCoordX}, Y={sample.GetCoordY}, R={sample.GetRadius}");
-        Debug.WriteLine($"[AlignZ] Reference spot: X={reference.GetCoordX}, Y={reference.GetCoordY}, R={reference.GetRadius}");
-
         int sampleRadius = sampleOld.GetRadius;
         int sampleRadiusUpdate = sample.GetRadius;
         int refRadius = reference.GetRadius;
 
-        Debug.WriteLine(
-            $"[AlignZ] Input radii [px]: RC={refRadius}, RVS={sampleRadiusUpdate}, RV={sampleRadius}, " +
-            $"RV - RVS={sampleRadius - sampleRadiusUpdate}; axial shift={axialMovement} mm");
-
-
         if (sampleRadius == sampleRadiusUpdate)
         {
             evaluation = AlignError.NoSampleShift;
-            Debug.WriteLine("[AlignZ] No measurable radius change.");
+
             return;
         }
         float sampleDistanceZ = axialMovement * (refRadius - sampleRadiusUpdate) / (sampleRadius - sampleRadiusUpdate);
-        Debug.WriteLine($"[AlignZ] Calculated distance: {sampleDistanceZ:F4} mm");
 
         spotMap[SpotKeyA.SampleSpot] = new Spot(
             sample.GetCoordX,
@@ -916,11 +867,12 @@ public class OpticalElementsAligner
         {
             spots.Clear();
             spotOnBorder = SpotOnBorder.None;
-            Debug.WriteLine("[Detection] Input image is null or empty.");
+
             return;
         }
 
-        Mat bin = ProcessingImg(img);
+        using Mat bin = ProcessingImg(img);
+        runner.SaveProcessedImage(bin);
 
         Cv2.FindContours(
             bin,
@@ -1026,17 +978,12 @@ public class OpticalElementsAligner
                         spot.GetCoordZ);
                 }
 
-                Debug.WriteLine(
-                    $"[Radius] Spot at ({spot.GetCoordX}, {spot.GetCoordY}): " +
-                    $"contour={spot.GetRadius} px, " +
-                    $"profile={(measuredRadius.HasValue ? $"{measuredRadius.Value} px" : "not found")}");
             }
         }
 
         FindWhiteBorder(bin);
 
         spots = sp;
-        bin.Dispose();
     }
 
     /// <summary>
@@ -1237,7 +1184,6 @@ public class OpticalElementsAligner
 
         Cv2.Threshold(img, bw, th, 255, ThresholdTypes.Binary);
         whiteCount = Cv2.CountNonZero(bw);
-
         int whiteCountPost = 0;
         int maxPixelsDiff = (int)(img.Height * img.Width / 100.0 * settings.MaxPixelsDiff);
 
@@ -1260,11 +1206,7 @@ public class OpticalElementsAligner
         }
 
         th = Math.Clamp(th + thresholdOffset, 0, 255);
-
         Cv2.Threshold(img, bw, th, 255, ThresholdTypes.Binary);
-
-        Debug.WriteLine($"[Threshold] Value: {th}, offset: {thresholdOffset}");
-
         return bw;
     }
 
@@ -1278,13 +1220,12 @@ public class OpticalElementsAligner
         Mat imgClosing = new Mat();
 
         Mat kernel = Cv2.GetStructuringElement(
-            MorphShapes.Rect,
-            new Size(5, 5));
+            settings.MorphCloseShape,
+            new Size(settings.CloseMorphKernel,
+                     settings.CloseMorphKernel));
 
         Cv2.MorphologyEx(img, imgClosing, MorphTypes.Close, kernel);
-
         kernel.Dispose();
-
         return imgClosing;
     }
 
@@ -1380,83 +1321,78 @@ public class OpticalElementsAligner
     }
 
     /// <summary>
-    /// Sestaví textový výsledek dokončeného měření podle zvoleného režimu.
+    /// Vypočítá výsledné korekční posuny optického elementu
+    /// a poloměry detekovaných bodů.
     /// </summary>
     /// <param name="imgWidth">Šířka snímku v pixelech.</param>
-    /// <returns>Formátované souřadnice a poloměry.</returns>
-    /// <exception cref="ArgumentOutOfRangeException">Šířka snímku není kladná.</exception>
-    /// <exception cref="InvalidOperationException">Výsledek měření není dostupný.</exception>
-    public String AlignerResult(int imgWidth)
+    /// <returns>
+    /// Korekční posuny X, Y, Z a poloměry vzorku a reference.
+    /// Posuny jsou vyjádřeny v milimetrech, v režimu flat
+    /// jsou posuny X a Y vyjádřeny ve stupních.
+    /// Nevyužité osy mají nulovou hodnotu.
+    /// </returns>
+    /// <exception cref="ArgumentOutOfRangeException">
+    /// Šířka snímku není kladná.
+    /// </exception>
+    /// <exception cref="InvalidOperationException">
+    /// Měření nebylo úspěšně dokončeno nebo byl zvolen neznámý režim.
+    /// </exception>
+    public (double X, double Y, double Z,
+        double Radius, double RefRadius) AlignerResult(int imgWidth)
     {
         if (imgWidth <= 0)
         {
             throw new ArgumentOutOfRangeException(nameof(imgWidth));
         }
 
-        if (GetRefSpot == null || GetSampleSpot == null ||
+        var reference = GetRefSpot;
+        var sample = GetSampleSpot;
+
+        if (reference == null || sample == null ||
             evaluation != AlignError.Ok || (RequiresZ && !isZCalculated))
         {
-            throw new InvalidOperationException("No completed alignment result is available.");
+            throw new InvalidOperationException(
+                "No completed alignment result is available.");
         }
 
-        float sampleDistanceX = 0;
-        float sampleDistanceY = 0;
+        double range = task == Task.flat
+            ? rangeLateralAngle
+            : rangeLateral;
 
-        float range = task == Task.flat ? rangeLateralAngle : rangeLateral;
+        double x = (reference.GetCoordX - sample.GetCoordX) * range / imgWidth;
+        double y = (reference.GetCoordY - sample.GetCoordY) * range / imgWidth;
 
-        if (columns == Axis.positiveX)
+        if (columns == Axis.negativeX)
         {
-            sampleDistanceX = (GetSampleSpot.GetCoordX - GetRefSpot.GetCoordX) * range / imgWidth;
+            x = -x;
         }
-        else if (columns == Axis.negativeX)
+
+        if (rows == Axis.negativeY)
         {
-            sampleDistanceX = -(GetSampleSpot.GetCoordX - GetRefSpot.GetCoordX) * range / imgWidth;
+            y = -y;
         }
 
-        if (rows == Axis.positiveY)
+        double radius = sample.GetRadius * (double)rangeLateral / imgWidth;
+        double refRadius = reference.GetRadius * (double)rangeLateral / imgWidth;
+
+        switch (task)
         {
-            sampleDistanceY = (GetSampleSpot.GetCoordY - GetRefSpot.GetCoordY) * range / imgWidth;
+            case Task.confocal:
+                return (x, y, -sample.GetCoordZ, radius, refRadius);
+
+            case Task.flat:
+                double scale = leverArmLength *
+                    Math.Sin(rangeLateralAngle * Math.PI / 180) / imgWidth;
+
+                return (x, y, 0,
+                    sample.GetRadius * scale,
+                    reference.GetRadius * scale);
+
+            case Task.ce:
+                return (0, 0, -sample.GetCoordZ, radius, refRadius);
+
+            default:
+                throw new InvalidOperationException("Unknown task.");
         }
-        else if (rows == Axis.negativeY)
-        {
-            sampleDistanceY = -(GetSampleSpot.GetCoordY - GetRefSpot.GetCoordY) * range / imgWidth;
-        }
-
-        var sb = new StringBuilder();
-
-        if (task == Task.confocal)
-        {
-            float sampleDistanceZ = GetSampleSpot.GetCoordZ;
-            float radius = GetSampleSpot.GetRadius * rangeLateral / imgWidth;
-            float refRadius = GetRefSpot.GetRadius * rangeLateral / imgWidth;
-
-            sb.AppendLine($"X(mm) = {sampleDistanceX:F4}")
-              .AppendLine($"Y(mm) = {sampleDistanceY:F4}")
-              .AppendLine($"Z(mm) = {sampleDistanceZ:F4}")
-              .AppendLine($"radius(mm) = {radius:F4}")
-              .AppendLine($"refRadius(mm) = {refRadius:F4}");
-        }
-        else if (task == Task.flat)
-        {
-            float radius = (float)(GetSampleSpot.GetRadius * (leverArmLength * Math.Sin(rangeLateralAngle * Math.PI / 180) / imgWidth));
-            float refRadius = (float)(GetRefSpot.GetRadius * (leverArmLength * Math.Sin(rangeLateralAngle * Math.PI / 180) / imgWidth));
-
-            sb.AppendLine($"X(degree) = {sampleDistanceX:F4}")
-              .AppendLine($"Y(degree) = {sampleDistanceY:F4}")
-              .AppendLine($"radius(mm) = {radius:F4}")
-              .AppendLine($"refRadius(mm) = {refRadius:F4}");
-        }
-        else if (task == Task.ce)
-        {
-            float radius = GetSampleSpot.GetRadius * rangeLateral / imgWidth;
-            float refRadius = GetRefSpot.GetRadius * rangeLateral / imgWidth;
-            float sampleDistanceZ = GetSampleSpot.GetCoordZ;
-
-            sb.AppendLine($"Z(mm) = {sampleDistanceZ:F4}")
-              .AppendLine($"radius(mm) = {radius:F4}")
-              .AppendLine($"refRadius(mm) = {refRadius:F4}");
-        }
-
-        return sb.ToString();
     }
 }
